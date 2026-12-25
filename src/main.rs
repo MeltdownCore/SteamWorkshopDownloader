@@ -85,7 +85,7 @@ enum UpdateStatus {
         total: Option<u64>,
     },
     Installed { version: String },
-    Saved { target: TargetOs, path: PathBuf },
+    Saved { release: ReleaseInfo, path: PathBuf },
     Error {
         message: String,
         hint: Option<String>,
@@ -95,7 +95,7 @@ enum UpdateStatus {
 
 enum UpdateAction {
     Check,
-    OpenDialog,
+    OpenDialog(ReleaseInfo),
     Restart,
     OpenFolder(PathBuf),
     OpenRelease(String),
@@ -330,11 +330,11 @@ impl WorkshopApp {
                         _ => None,
                     };
                     match result {
-                        Ok(UpdateResult::Installed { version, .. }) => {
+                        Ok(UpdateResult::Installed { version }) => {
                             self.update_status = UpdateStatus::Installed { version };
                         }
-                        Ok(UpdateResult::Saved { target, path, .. }) => {
-                            self.update_status = UpdateStatus::Saved { target, path };
+                        Ok(UpdateResult::Saved { release, path }) => {
+                            self.update_status = UpdateStatus::Saved { release, path };
                         }
                         Err(err) => {
                             self.update_status = UpdateStatus::Error {
@@ -419,6 +419,9 @@ impl WorkshopApp {
     }
 
     fn restart_app(&mut self, ctx: &egui::Context) {
+        if self.running || self.update_busy() {
+            return;
+        }
         let spawned =
             std::env::current_exe().and_then(|exe| ProcessCommand::new(exe).spawn().map(|_| ()));
         match spawned {
@@ -1276,7 +1279,8 @@ impl WorkshopApp {
                                     ),
                                 );
                             }
-                            UpdateStatus::Saved { target, path } => {
+                            UpdateStatus::Saved { release, path } => {
+                                let saved_for = TargetOs::current().other();
                                 ui.label(
                                     RichText::new("Update saved to Downloads")
                                         .font(bold(15.5))
@@ -1288,10 +1292,25 @@ impl WorkshopApp {
                                     TEXT_SOFT,
                                     &format!(
                                         "The {} file is ready to install when you need it:",
-                                        target.label()
+                                        saved_for.label()
                                     ),
                                 );
                                 helper(ui, MUTED, &path.display().to_string());
+                                ui.add_space(2.0);
+                                if can_act
+                                    && ui
+                                        .link(
+                                            RichText::new(format!(
+                                                "Also get the {} version",
+                                                TargetOs::current().label()
+                                            ))
+                                            .size(12.0)
+                                            .color(MUTED),
+                                        )
+                                        .clicked()
+                                {
+                                    action = Some(UpdateAction::OpenDialog(release.clone()));
+                                }
                             }
                             UpdateStatus::Error {
                                 message,
@@ -1333,59 +1352,9 @@ impl WorkshopApp {
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = match &status {
-                        UpdateStatus::Idle => "Check for updates",
-                        UpdateStatus::Checking => "Checking…",
-                        UpdateStatus::UpToDate { .. } => "Check again",
-                        UpdateStatus::Available(_) => "Update…",
-                        UpdateStatus::Downloading { .. } => "Downloading…",
-                        UpdateStatus::Installed { .. } => "Restart app",
-                        UpdateStatus::Saved { .. } => "Open folder",
-                        UpdateStatus::Error { release, .. } => {
-                            if release.is_some() {
-                                "Update…"
-                            } else {
-                                "Try again"
-                            }
-                        }
-                    };
-                    let accent = matches!(
-                        status,
-                        UpdateStatus::Available(_)
-                            | UpdateStatus::Installed { .. }
-                            | UpdateStatus::Downloading { .. }
-                            | UpdateStatus::Error {
-                                release: Some(_),
-                                ..
-                            }
-                    );
-                    let enabled = match &status {
-                        UpdateStatus::Idle
-                        | UpdateStatus::UpToDate { .. }
-                        | UpdateStatus::Available(_)
-                        | UpdateStatus::Error { .. } => can_act,
-                        UpdateStatus::Installed { .. } | UpdateStatus::Saved { .. } => true,
-                        UpdateStatus::Checking | UpdateStatus::Downloading { .. } => false,
-                    };
-                    if action_button(ui, button_w, 40.0, label, accent, enabled) {
-                        action = match &status {
-                            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } => {
-                                Some(UpdateAction::Check)
-                            }
-                            UpdateStatus::Available(_) => Some(UpdateAction::OpenDialog),
-                            UpdateStatus::Installed { .. } => Some(UpdateAction::Restart),
-                            UpdateStatus::Saved { path, .. } => {
-                                Some(UpdateAction::OpenFolder(path.clone()))
-                            }
-                            UpdateStatus::Error { release, .. } => {
-                                if release.is_some() {
-                                    Some(UpdateAction::OpenDialog)
-                                } else {
-                                    Some(UpdateAction::Check)
-                                }
-                            }
-                            UpdateStatus::Checking | UpdateStatus::Downloading { .. } => None,
-                        };
+                    let (label, accent, primary) = update_primary_action(&status, can_act);
+                    if action_button(ui, button_w, 40.0, label, accent, primary.is_some()) {
+                        action = primary;
                     }
                 });
             });
@@ -1407,8 +1376,9 @@ impl WorkshopApp {
         };
         match action {
             UpdateAction::Check => self.start_update_check(ui.ctx()),
-            UpdateAction::OpenDialog => {
+            UpdateAction::OpenDialog(release) => {
                 if !self.running && !self.update_busy() {
+                    self.update_status = UpdateStatus::Available(release);
                     self.show_update_dialog = true;
                 }
             }
@@ -1557,6 +1527,7 @@ impl eframe::App for WorkshopApp {
 
         if !self.running
             && !self.update_busy()
+            && !self.show_update_dialog
             && (start_requested || (enter_pressed && text_field_focused))
         {
             self.start_download(ctx);
@@ -1860,6 +1831,55 @@ fn primary_button(
         .clicked()
     })
     .inner
+}
+
+/// Label, accent style, and action for the main button of the updates card.
+/// `None` as the action means the button is shown but disabled.
+fn update_primary_action(
+    status: &UpdateStatus,
+    can_act: bool,
+) -> (&'static str, bool, Option<UpdateAction>) {
+    match status {
+        UpdateStatus::Idle => (
+            "Check for updates",
+            false,
+            can_act.then_some(UpdateAction::Check),
+        ),
+        UpdateStatus::Checking => ("Checking…", false, None),
+        UpdateStatus::UpToDate { .. } => (
+            "Check again",
+            false,
+            can_act.then_some(UpdateAction::Check),
+        ),
+        UpdateStatus::Available(release) => (
+            "Update…",
+            true,
+            can_act.then(|| UpdateAction::OpenDialog(release.clone())),
+        ),
+        UpdateStatus::Downloading { .. } => ("Downloading…", true, None),
+        UpdateStatus::Installed { .. } => (
+            "Restart app",
+            true,
+            can_act.then_some(UpdateAction::Restart),
+        ),
+        UpdateStatus::Saved { path, .. } => (
+            "Open folder",
+            false,
+            can_act.then(|| UpdateAction::OpenFolder(path.clone())),
+        ),
+        UpdateStatus::Error { release, .. } => match release {
+            Some(release) => (
+                "Update…",
+                true,
+                can_act.then(|| UpdateAction::OpenDialog(release.clone())),
+            ),
+            None => (
+                "Try again",
+                false,
+                can_act.then_some(UpdateAction::Check),
+            ),
+        },
+    }
 }
 
 fn action_button(

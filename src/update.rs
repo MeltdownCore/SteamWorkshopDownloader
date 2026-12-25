@@ -73,6 +73,14 @@ impl TargetOs {
         }
     }
 
+    /// The other system that each release also provides a file for.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Windows => Self::Linux,
+            Self::Linux => Self::Windows,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Windows => "Windows",
@@ -100,6 +108,10 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub windows_url: Option<String>,
     pub linux_url: Option<String>,
+    /// SHA-256 digest listed by GitHub for the Windows file, as lowercase hex.
+    pub windows_digest: Option<String>,
+    /// SHA-256 digest listed by GitHub for the Linux file, as lowercase hex.
+    pub linux_digest: Option<String>,
 }
 
 impl ReleaseInfo {
@@ -107,6 +119,14 @@ impl ReleaseInfo {
         match target {
             TargetOs::Windows => self.windows_url.as_deref(),
             TargetOs::Linux => self.linux_url.as_deref(),
+        }
+    }
+
+    /// SHA-256 digest (lowercase hex) that GitHub lists for `target`, if any.
+    pub fn asset_digest(&self, target: TargetOs) -> Option<&str> {
+        match target {
+            TargetOs::Windows => self.windows_digest.as_deref(),
+            TargetOs::Linux => self.linux_digest.as_deref(),
         }
     }
 
@@ -129,15 +149,11 @@ impl ReleaseInfo {
 /// What happened after a release file was downloaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateResult {
-    /// The version for this computer replaced (or will replace, after the app
-    /// restarts) the current app file.
-    Installed { target: TargetOs, version: String },
+    /// Version `version` for this computer replaced the current app file. The
+    /// app must restart to run it.
+    Installed { version: String },
     /// The version for the other operating system was saved for later use.
-    Saved {
-        target: TargetOs,
-        version: String,
-        path: PathBuf,
-    },
+    Saved { release: ReleaseInfo, path: PathBuf },
 }
 
 /// Parse a release tag such as `v1.2.0` or `1.2` into numeric parts.
@@ -219,6 +235,17 @@ fn is_trusted_release_page(url: &str) -> bool {
     }
 }
 
+/// Accept a GitHub asset digest such as `sha256:27b0…` as lowercase hex.
+fn parse_sha256_digest(value: Option<&serde_json::Value>) -> Option<String> {
+    let raw = value?.as_str()?.trim();
+    let hex = raw.strip_prefix("sha256:")?;
+    if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 /// Read the GitHub release JSON. Missing assets stay `None`; an asset with an
 /// unexpected URL is rejected.
 pub fn parse_release(json: &str) -> Result<ReleaseInfo, UpdateError> {
@@ -257,6 +284,8 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, UpdateError> {
 
     let mut windows_url = None;
     let mut linux_url = None;
+    let mut windows_digest = None;
+    let mut linux_digest = None;
     if let Some(assets) = value.get("assets").and_then(|v| v.as_array()) {
         for asset in assets {
             let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -275,9 +304,16 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, UpdateError> {
                     Some("Open the release page on GitHub to download it by hand."),
                 ));
             }
+            let digest = parse_sha256_digest(asset.get("digest"));
             match target {
-                TargetOs::Windows => windows_url = Some(url.to_string()),
-                TargetOs::Linux => linux_url = Some(url.to_string()),
+                TargetOs::Windows => {
+                    windows_url = Some(url.to_string());
+                    windows_digest = digest;
+                }
+                TargetOs::Linux => {
+                    linux_url = Some(url.to_string());
+                    linux_digest = digest;
+                }
             }
         }
     }
@@ -288,6 +324,8 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, UpdateError> {
         html_url,
         windows_url,
         linux_url,
+        windows_digest,
+        linux_digest,
     })
 }
 
@@ -467,6 +505,106 @@ pub fn unique_download_path(dir: &Path, file_name: &str) -> PathBuf {
     dir.join(format!("{stem}-{}{extension}", std::process::id()))
 }
 
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// SHA-256 of `data` as lowercase hex. Used to compare a downloaded release
+/// file with the digest that GitHub lists for it.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut message = Vec::with_capacity(data.len() + 72);
+    message.extend_from_slice(data);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in message.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (index, word) in chunk.chunks_exact(4).enumerate() {
+            w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for index in 16..64 {
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
+            w[index] = w[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[index - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for index in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[index])
+                .wrapping_add(w[index]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
+}
+
+/// Fail when the file at `path` does not have the SHA-256 digest `expected_hex`.
+pub fn verify_file_digest(path: &Path, expected_hex: &str) -> Result<(), UpdateError> {
+    let bytes = fs::read(path).map_err(|err| {
+        UpdateError::new(
+            format!("Could not read the downloaded update to check it: {err}"),
+            Some("Try the update again."),
+        )
+    })?;
+    if sha256_hex(&bytes).eq_ignore_ascii_case(expected_hex.trim()) {
+        Ok(())
+    } else {
+        Err(UpdateError::new(
+            "The downloaded update file does not match the checksum from GitHub.",
+            Some("Try again. If it happens again, download the new version from the release page on GitHub."),
+        ))
+    }
+}
+
 /// Copy a downloaded file for the other operating system into `downloads_dir`
 /// under a name that does not overwrite older downloads. The staged file is
 /// removed on success.
@@ -520,6 +658,12 @@ pub fn download_and_apply(
         let _ = fs::remove_file(&staged);
         return Err(err);
     }
+    if let Some(expected) = release.asset_digest(target) {
+        if let Err(err) = verify_file_digest(&staged, expected) {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+    }
 
     if target == TargetOs::current() {
         let current_exe = match std::env::current_exe() {
@@ -538,7 +682,6 @@ pub fn download_and_apply(
         }
         let _ = fs::remove_file(&staged);
         Ok(UpdateResult::Installed {
-            target,
             version: release.version.clone(),
         })
     } else {
@@ -550,8 +693,7 @@ pub fn download_and_apply(
         });
         match save_other_platform(&staged, &downloads, &release.download_file_name(target)) {
             Ok(path) => Ok(UpdateResult::Saved {
-                target,
-                version: release.version.clone(),
+                release: release.clone(),
                 path,
             }),
             Err(err) => {
@@ -756,11 +898,13 @@ mod tests {
       "assets": [
         {
           "name": "SteamWorkshopDownloader.exe",
-          "browser_download_url": "https://github.com/MeltdownCore/SteamWorkshopDownloader/releases/download/v1.2.0/SteamWorkshopDownloader.exe"
+          "browser_download_url": "https://github.com/MeltdownCore/SteamWorkshopDownloader/releases/download/v1.2.0/SteamWorkshopDownloader.exe",
+          "digest": "sha256:27b0db3a227e1cea898d4144fa7c90487fec1b36621714ede482e25c7d333183"
         },
         {
           "name": "SteamWorkshopDownloader-linux-x86_64.tar.gz",
-          "browser_download_url": "https://github.com/MeltdownCore/SteamWorkshopDownloader/releases/download/v1.2.0/SteamWorkshopDownloader-linux-x86_64.tar.gz"
+          "browser_download_url": "https://github.com/MeltdownCore/SteamWorkshopDownloader/releases/download/v1.2.0/SteamWorkshopDownloader-linux-x86_64.tar.gz",
+          "digest": "sha256:d3a1127b8fb603cc7f540ebaa1998a9b4e2308691ca4ee955d7141ec169bd601"
         }
       ]
     }"#;
@@ -842,6 +986,16 @@ mod tests {
             Some("https://github.com/MeltdownCore/SteamWorkshopDownloader/releases/download/v1.2.0/SteamWorkshopDownloader-linux-x86_64.tar.gz")
         );
         assert_eq!(
+            release.asset_digest(TargetOs::Windows),
+            Some("27b0db3a227e1cea898d4144fa7c90487fec1b36621714ede482e25c7d333183")
+        );
+        assert_eq!(
+            release.asset_digest(TargetOs::Linux),
+            Some("d3a1127b8fb603cc7f540ebaa1998a9b4e2308691ca4ee955d7141ec169bd601")
+        );
+        assert_eq!(TargetOs::Windows.other(), TargetOs::Linux);
+        assert_eq!(TargetOs::Linux.other(), TargetOs::Windows);
+        assert_eq!(
             release.download_file_name(TargetOs::Windows),
             "SteamWorkshopDownloader-1.2.0.exe"
         );
@@ -878,6 +1032,76 @@ mod tests {
         assert!(parse_release(prerelease).is_err());
 
         assert!(parse_release("not json").is_err());
+    }
+
+    #[test]
+    fn parses_asset_digests_and_ignores_bad_ones() {
+        let json = r#"{
+          "tag_name": "v2.0.0",
+          "assets": [
+            {
+              "name": "SteamWorkshopDownloader.exe",
+              "browser_download_url": "https://github.com/MeltdownCore/SteamWorkshopDownloader/releases/download/v2.0.0/SteamWorkshopDownloader.exe",
+              "digest": "sha256:27B0DB3A227E1CEA898D4144FA7C90487FEC1B36621714EDE482E25C7D333183"
+            },
+            {
+              "name": "SteamWorkshopDownloader-linux-x86_64.tar.gz",
+              "browser_download_url": "https://github.com/MeltdownCore/SteamWorkshopDownloader/releases/download/v2.0.0/SteamWorkshopDownloader-linux-x86_64.tar.gz",
+              "digest": "md5:abc"
+            }
+          ]
+        }"#;
+        let release = parse_release(json).unwrap();
+        assert_eq!(
+            release.asset_digest(TargetOs::Windows),
+            Some("27b0db3a227e1cea898d4144fa7c90487fec1b36621714ede482e25c7d333183")
+        );
+        assert_eq!(release.asset_digest(TargetOs::Linux), None);
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Long input that needs many blocks.
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn verify_file_digest_accepts_match_and_rejects_change() {
+        let dir = test_dir("digest");
+        let file = dir.join("asset.bin");
+        fs::write(&file, b"abc").unwrap();
+        verify_file_digest(
+            &file,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        .unwrap();
+        verify_file_digest(
+            &file,
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+        )
+        .unwrap();
+        let err = verify_file_digest(
+            &file,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("does not match the checksum"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1046,6 +1270,8 @@ mod tests {
             html_url: RELEASE_PAGE.into(),
             windows_url: None,
             linux_url: None,
+            windows_digest: None,
+            linux_digest: None,
         };
         let err = download_and_apply(&release, TargetOs::Windows, &mut |_, _| {})
             .unwrap_err();

@@ -10,7 +10,7 @@ A small desktop app for Windows and Linux that downloads a Steam Workshop item b
 - **Your folder, your layout.** Pick any save folder with Browse. Each item gets its own new subfolder, so files from different items never mix.
 - **Progress and details.** See the current step, a progress bar, the item name and game, and an activity log if something goes wrong.
 - **Optional Steam account.** Some games block anonymous Workshop downloads. Turn on **Use a Steam account**, enter your Steam username, and SteamCMD opens in its own window for your password and Steam Guard code. This app never sees or saves them.
-- **Built-in updates.** The header shows the current version. Use **Check for updates** to read the newest GitHub release. When a newer version exists, a dialog asks whether you want the Windows or Linux version. The version for the computer you are on is installed in place with one click on **Restart app**; the version for the other system is saved to your Downloads folder.
+- **Built-in updates.** The header shows the current version. Use **Check for updates** to read the newest GitHub release. When a newer version exists, a dialog asks whether you want the Windows or Linux version. The version for the computer you are on is downloaded, checked against the SHA-256 checksum GitHub lists, and installed in place; select **Restart app** to start it. The version for the other system is saved to your Downloads folder.
 
 ### Update dialog
 
@@ -59,7 +59,7 @@ On Linux the app keeps its data in `~/.local/share/SteamWorkshopDownloader` (or 
 
 ## How updates work
 
-1. Open the app. The pill in the header (for example `v1.2.0`) shows your version, and the **App updates** card sits at the bottom of the window.
+1. Open the app. The pill in the header (for example `v1.2.1`) shows your version, and the **App updates** card sits at the bottom of the window.
 2. Select **Check for updates**. The app reads the newest published release from the GitHub API. If you already have the newest version, it says so. If GitHub is busy or rate-limits the check, it shows a short message and you can try again.
 3. If a newer version exists, select **Update…**. A dialog asks: **Which version would you like to download?**
    - **Windows** — `SteamWorkshopDownloader.exe`
@@ -67,11 +67,11 @@ On Linux the app keeps its data in `~/.local/share/SteamWorkshopDownloader` (or 
 
    The card for the computer you are using is marked **This computer**.
 4. Choose a file:
-   - **Version for this computer:** the file is downloaded, checked, and put in place of the current app file. Select **Restart app** to start the new version.
+   - **Version for this computer:** the file is downloaded, checked against the SHA-256 checksum from GitHub, and put in place of the current app file. Select **Restart app** to start the new version.
      - On Windows the running app file is renamed to `SteamWorkshopDownloader.exe.old`, the new file takes its place, and the old file is removed at the next start.
      - On Linux the app is read from the `.tar.gz` archive, checked to be a 64-bit x86-64 Linux program, given run permissions, and swapped in.
-   - **Version for the other system:** the file is saved to your Downloads folder with its version in the file name, for example `SteamWorkshopDownloader-1.2.0.exe` or `SteamWorkshopDownloader-1.2.0-linux-x86_64.tar.gz`. If a file with that name already exists, a number is added (` … (1).exe`) so nothing is overwritten. Use **Open folder** to find it.
-5. Update actions and Workshop downloads are never active at the same time. The update buttons are disabled while a Workshop download runs, and the download button is disabled while an update is checked or downloaded.
+   - **Version for the other system:** the file is saved to your Downloads folder with its version in the file name, for example `SteamWorkshopDownloader-1.2.1.exe` or `SteamWorkshopDownloader-1.2.1-linux-x86_64.tar.gz`. If a file with that name already exists, a number is added (` … (1).exe`) so nothing is overwritten. Use **Open folder** to find it. To also get the file for this computer without a restart, select **Also get the Windows version** (or **Also get the Linux version**) to open the choice dialog again.
+5. The update buttons and Workshop downloads never run at the same time. While a Workshop download runs, the update buttons (including **Restart app** and **Open folder**) are disabled. While an update is checked or downloaded, the download button is disabled.
 
 Updating in place needs write access to the folder that holds the app. If the app is in a read-only location, the app shows an error instead of a partial install; install the archive by hand in that case.
 
@@ -98,7 +98,7 @@ The release files on GitHub are built like this:
 cargo test --lib
 ```
 
-This runs the unit tests, including the update tests (version comparison, release data parsing, trusted GitHub link checks, unique download names, Windows and Linux install steps). The GitHub Actions workflow runs the same tests on Arch Linux, builds the release binary, starts the app under Xvfb to confirm a visible window appears, and tests `install.sh` in a temporary home folder.
+This runs the unit tests, including the update tests (version comparison, release data parsing, trusted GitHub link checks, SHA-256 checksum checks, unique download names, Windows and Linux install steps). The GitHub Actions workflow runs the same tests on Arch Linux, builds the release binary, starts the app under Xvfb to confirm a visible window appears, and tests `install.sh` in a temporary home folder.
 
 Some tests that use SteamCMD and the Steam Web API are ignored by default because they need the internet:
 
