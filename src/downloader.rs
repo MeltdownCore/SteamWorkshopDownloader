@@ -189,30 +189,27 @@ pub fn run_download(
         return Err(DownloadError::cancelled());
     }
 
-    let source_dir = options
-        .steamcmd_dir
-        .join("steamapps")
-        .join("workshop")
-        .join("content")
-        .join(item.app_id.to_string())
-        .join(item.id.to_string());
-
-    clear_cache_dir(&source_dir)?;
-
-    let result = run_steamcmd(&exe, options, &item, &source_dir, cancel, emit);
-    if let Err(err) = result {
-        // Do not leave a half-downloaded cache folder behind.
-        remove_cache_later(&source_dir);
-        return Err(err);
+    let cache_dirs = cache_dir_candidates(&options.steamcmd_dir, item.app_id, item.id);
+    for cache_dir in &cache_dirs {
+        clear_cache_dir(cache_dir)?;
     }
+
+    let source_dir = match run_steamcmd(&exe, options, &item, &cache_dirs, cancel, emit) {
+        Ok(source_dir) => source_dir,
+        Err(err) => {
+            // Do not leave a half-downloaded cache folder behind.
+            remove_cache_later(&cache_dirs);
+            return Err(err);
+        }
+    };
     if is_cancelled(cancel) {
-        remove_cache_later(&source_dir);
+        remove_cache_later(&cache_dirs);
         return Err(DownloadError::cancelled());
     }
 
     let (source_files, source_bytes) = dir_stats(&source_dir);
     if source_files == 0 {
-        let _ = fs::remove_dir_all(&source_dir);
+        remove_cache_later(&cache_dirs);
         return Err(DownloadError::new(
             ErrorKind::DownloadFailed,
             "SteamCMD finished without saving any files.",
@@ -220,10 +217,17 @@ pub fn run_download(
         .with_hint("Try again. If the problem continues, read the activity log."));
     }
 
-    let copy_result = copy_to_destination(&item, &source_dir, &options.save_root, source_bytes, cancel, emit);
+    let copy_result = copy_to_destination(
+        &item,
+        &source_dir,
+        &options.save_root,
+        source_bytes,
+        cancel,
+        emit,
+    );
 
     // The item is now in the user's folder (or the copy failed). The cache copy is no longer needed.
-    let _ = fs::remove_dir_all(&source_dir);
+    remove_cache_later(&cache_dirs);
     copy_result
 }
 
@@ -244,11 +248,102 @@ fn clear_cache_dir(source_dir: &Path) -> Result<(), DownloadError> {
     Ok(())
 }
 
-fn remove_cache_later(source_dir: &Path) {
+fn remove_cache_later(cache_dirs: &[PathBuf]) {
     // SteamCMD processes have already ended or been terminated. Give Windows a moment to
-    // release file handles, then remove the cache copy.
+    // release file handles, then remove the cache copies.
     thread::sleep(Duration::from_millis(250));
-    let _ = fs::remove_dir_all(source_dir);
+    for dir in cache_dirs {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn steamcmd_private_home(dir: &Path) -> PathBuf {
+    dir.join("home")
+}
+
+/// Folders where SteamCMD may keep its logs and `steamapps` folder. On Linux, SteamCMD uses
+/// `$HOME/Steam` (or another Steam folder under HOME), even when its program lives elsewhere.
+fn steamcmd_runtime_roots(dir: &Path) -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = steamcmd_private_home(dir);
+        vec![
+            home.join("Steam"),
+            dir.to_path_buf(),
+            home.join(".local").join("share").join("Steam"),
+            home.join(".steam").join("steam"),
+        ]
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        vec![dir.to_path_buf()]
+    }
+}
+
+/// Cache folder candidates for one Workshop item, one per possible SteamCMD root.
+fn cache_dir_candidates(dir: &Path, app_id: u32, item_id: u64) -> Vec<PathBuf> {
+    let tail = Path::new("steamapps")
+        .join("workshop")
+        .join("content")
+        .join(app_id.to_string())
+        .join(item_id.to_string());
+    let mut dirs = Vec::new();
+    for root in steamcmd_runtime_roots(dir) {
+        let candidate = root.join(&tail);
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+fn cache_dirs_stats(dirs: &[PathBuf]) -> (u64, u64) {
+    let mut files = 0;
+    let mut bytes = 0;
+    for dir in dirs {
+        let (dir_files, dir_bytes) = dir_stats(dir);
+        files += dir_files;
+        bytes += dir_bytes;
+    }
+    (files, bytes)
+}
+
+/// Find the folder that holds the downloaded item. SteamCMD prints the exact folder in its
+/// "Success. Downloaded item ... to ..." line; that line is the fallback when no candidate
+/// folder has files.
+fn resolve_downloaded_dir(cache_dirs: &[PathBuf], combined: &str, item_id: u64) -> Option<PathBuf> {
+    let mut best: Option<(u64, &PathBuf)> = None;
+    for dir in cache_dirs {
+        let (files, bytes) = dir_stats(dir);
+        if files > 0 && best.map_or(true, |(best_bytes, _)| bytes > best_bytes) {
+            best = Some((bytes, dir));
+        }
+    }
+    if let Some((_, dir)) = best {
+        return Some(dir.clone());
+    }
+    let path = downloaded_path_from_logs(combined, item_id)?;
+    (dir_stats(&path).0 > 0).then_some(path)
+}
+
+fn downloaded_path_from_logs(combined: &str, item_id: u64) -> Option<PathBuf> {
+    let marker = format!("Downloaded item {item_id} to \"");
+    for raw in combined.lines() {
+        let line = strip_ansi(raw);
+        let Some(start) = line.find(&marker) else {
+            continue;
+        };
+        let rest = &line[start + marker.len()..];
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        let path = rest[..end].trim();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
 }
 
 fn ensure_steamcmd(
@@ -658,15 +753,17 @@ fn run_steamcmd(
     exe: &Path,
     options: &DownloadOptions,
     item: &WorkshopItem,
-    source_dir: &Path,
+    cache_dirs: &[PathBuf],
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(DownloadEvent),
-) -> Result<(), DownloadError> {
+) -> Result<PathBuf, DownloadError> {
     let dir = &options.steamcmd_dir;
     let account = options.account.as_deref().filter(|name| !name.trim().is_empty());
     let is_account = account.is_some();
 
-    if let Some(parent) = source_dir.parent() {
+    // Only prepare the primary cache parent. Other roots are checked in case SteamCMD picks a
+    // different one, and SteamCMD creates its folders there itself.
+    if let Some(parent) = cache_dirs.first().and_then(|source_dir| source_dir.parent()) {
         let _ = fs::create_dir_all(parent);
     }
     let initial_offsets = snapshot_log_offsets(dir);
@@ -681,17 +778,15 @@ fn run_steamcmd(
         .arg(item.app_id.to_string())
         .arg(item.id.to_string())
         .arg("+quit");
+    #[cfg(target_os = "linux")]
+    prepare_linux_command(&mut command, dir)?;
 
     let mut log_tails: Vec<LogTail> = if is_account {
         Vec::new()
     } else {
         // Tail the logs even in anonymous mode: a first run relaunches SteamCMD, and the
         // relaunched process writes to log files instead of the original stdout pipe.
-        vec![
-            LogTail::new(dir.join("logs").join("console_log.txt")),
-            LogTail::new(dir.join("logs").join("workshop_log.txt")),
-            LogTail::new(dir.join("logs").join("stderr.txt")),
-        ]
+        log_paths(dir).into_iter().map(LogTail::new).collect()
     };
 
     let (mut child, stdout_rx) = if is_account {
@@ -795,7 +890,7 @@ fn run_steamcmd(
             }
 
             if last_size_poll.elapsed() >= Duration::from_millis(350) {
-                let (_, bytes) = dir_stats(source_dir);
+                let (_, bytes) = cache_dirs_stats(cache_dirs);
                 if bytes > 0 || filter.in_item_phase {
                     filter.in_item_phase = true;
                     filter.update_phase = false;
@@ -844,7 +939,7 @@ fn run_steamcmd(
                         .map_or(true, |last| last.elapsed() >= Duration::from_millis(700));
                     if due && check_logs {
                         last_signal_check = Some(Instant::now());
-                        let (files, _) = dir_stats(source_dir);
+                        let (files, _) = cache_dirs_stats(cache_dirs);
                         if files > 0 {
                             break;
                         }
@@ -928,13 +1023,12 @@ fn run_steamcmd(
 
     match result {
         Ok(_exit_code) => {
-            let (files, _) = dir_stats(source_dir);
-            if files > 0 {
-                return Ok(());
-            }
-
             let appended = read_logs_since(dir, &initial_offsets);
             let combined = format!("{}\n{}", captured, appended);
+            if let Some(source_dir) = resolve_downloaded_dir(cache_dirs, &combined, item.id) {
+                return Ok(source_dir);
+            }
+
             let err = classify_failure(&combined, is_account, item.id);
             Err(err)
         }
@@ -953,6 +1047,34 @@ fn spawn_error(err: io::Error, is_account: bool) -> DownloadError {
     DownloadError::new(ErrorKind::SteamCmdSetup, "Could not start SteamCMD.")
         .with_hint(hint)
         .with_detail(err.to_string())
+}
+
+/// Give Linux SteamCMD a private HOME inside the app folder. SteamCMD then keeps its runtime
+/// files, logs, and workshop cache there instead of in the user's home or Steam folder.
+#[cfg(target_os = "linux")]
+fn prepare_linux_command(command: &mut Command, dir: &Path) -> Result<(), DownloadError> {
+    let home = steamcmd_private_home(dir);
+    let data = home.join(".local").join("share");
+    let config = home.join(".config");
+    let cache = home.join(".cache");
+    let state = home.join(".local").join("state");
+    for path in [&home, &data, &config, &cache, &state] {
+        fs::create_dir_all(path).map_err(|err| {
+            DownloadError::new(
+                ErrorKind::SteamCmdSetup,
+                "Could not create the folder for SteamCMD.",
+            )
+            .with_hint("Check that the app data folder is writable.")
+            .with_detail(err.to_string())
+        })?;
+    }
+    command
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_STATE_HOME", &state);
+    Ok(())
 }
 
 fn configure_anonymous_command(command: &mut Command) {
@@ -1007,6 +1129,27 @@ fn spawn_console_command(command: &mut Command) -> io::Result<Child> {
     let program: OsString = command.get_program().to_os_string();
     let args: Vec<OsString> = command.get_args().map(|arg| arg.to_os_string()).collect();
     let cwd = command.get_current_dir().map(Path::to_path_buf);
+    let envs: Vec<OsString> = command
+        .get_envs()
+        .filter_map(|(key, value)| {
+            let (key, value) = (key?, value?);
+            let mut pair = key.to_os_string();
+            pair.push("=");
+            pair.push(value);
+            Some(pair)
+        })
+        .collect();
+    let mut target: Vec<OsString> = Vec::new();
+    if envs.is_empty() {
+        target.push(program);
+    } else {
+        // Set variables in the command itself, so they still apply when a terminal server
+        // starts the command for us.
+        target.push(OsString::from("/usr/bin/env"));
+        target.extend(envs);
+        target.push(program);
+    }
+    target.extend(args);
 
     let mut terminals: Vec<(OsString, TerminalArgs)> = Vec::new();
     if let Some(term) = std::env::var_os("TERMINAL").filter(|term| !term.is_empty()) {
@@ -1044,19 +1187,19 @@ fn spawn_console_command(command: &mut Command) -> io::Result<Child> {
             .stderr(Stdio::null());
         match kind {
             TerminalArgs::DashE => {
-                launcher.arg("-e").arg(&program).args(&args);
+                launcher.arg("-e").args(&target);
             }
             TerminalArgs::DashX => {
-                launcher.arg("-x").arg(&program).args(&args);
+                launcher.arg("-x").args(&target);
             }
             TerminalArgs::DashDash => {
-                launcher.arg("--").arg(&program).args(&args);
+                launcher.arg("--").args(&target);
             }
             TerminalArgs::Direct => {
-                launcher.arg(&program).args(&args);
+                launcher.args(&target);
             }
             TerminalArgs::WezTerm => {
-                launcher.arg("start").arg("--").arg(&program).args(&args);
+                launcher.arg("start").arg("--").args(&target);
             }
         }
         match launcher.spawn() {
@@ -1523,10 +1666,13 @@ impl LogTail {
 }
 
 fn log_paths(dir: &Path) -> Vec<PathBuf> {
-    LOG_NAMES
-        .iter()
-        .map(|name| dir.join("logs").join(name))
-        .collect()
+    let mut paths = Vec::new();
+    for root in steamcmd_runtime_roots(dir) {
+        for name in LOG_NAMES {
+            paths.push(root.join("logs").join(name));
+        }
+    }
+    paths
 }
 
 fn snapshot_log_offsets(dir: &Path) -> Vec<(PathBuf, u64)> {
@@ -2289,6 +2435,43 @@ mod tests {
     }
 
     #[test]
+    fn parses_downloaded_path_from_output() {
+        let output = "Success. Downloaded item 454118349 to \"/home/me/Steam/steamapps/workshop/content/440/454118349\" (28337245 bytes)\n";
+        assert_eq!(
+            downloaded_path_from_logs(output, 454118349),
+            Some(PathBuf::from(
+                "/home/me/Steam/steamapps/workshop/content/440/454118349"
+            ))
+        );
+        assert_eq!(downloaded_path_from_logs(output, 123), None);
+    }
+
+    #[test]
+    fn cache_candidates_include_steamcmd_folder() {
+        let base = Path::new("steamcmd-dir");
+        let candidates = cache_dir_candidates(base, 440, 454118349);
+        assert!(candidates.contains(
+            &base
+                .join("steamapps")
+                .join("workshop")
+                .join("content")
+                .join("440")
+                .join("454118349")
+        ));
+        #[cfg(target_os = "linux")]
+        assert!(candidates.contains(
+            &base
+                .join("home")
+                .join("Steam")
+                .join("steamapps")
+                .join("workshop")
+                .join("content")
+                .join("440")
+                .join("454118349")
+        ));
+    }
+
+    #[test]
     fn copy_creates_unique_folders_and_counts_files() {
         let base = std::env::temp_dir().join(format!(
             "wsd-copy-test-{}-{}",
@@ -2359,15 +2542,10 @@ mod tests {
                     .join("cp_glassworks_rc7a.bsp")
                     .is_file());
                 assert!(outcome.output_dir.starts_with(base.join("out")));
-                // Cache item folder should be cleaned up after a successful copy.
-                let cache = base
-                    .join("steamcmd")
-                    .join("steamapps")
-                    .join("workshop")
-                    .join("content")
-                    .join("440")
-                    .join("454118349");
-                assert!(!cache.exists(), "cache folder should be removed after copying");
+                // Cache item folders should be cleaned up after a successful copy.
+                for cache in cache_dir_candidates(&options.steamcmd_dir, 440, 454118349) {
+                    assert!(!cache.exists(), "cache folder should be removed after copying");
+                }
                 let _ = fs::remove_dir_all(&base);
             }
             Err(err) => {
