@@ -1132,7 +1132,7 @@ fn spawn_console_command(command: &mut Command) -> io::Result<Child> {
     let envs: Vec<OsString> = command
         .get_envs()
         .filter_map(|(key, value)| {
-            let (key, value) = (key?, value?);
+            let value = value?;
             let mut pair = key.to_os_string();
             pair.push("=");
             pair.push(value);
