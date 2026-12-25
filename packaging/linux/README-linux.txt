@@ -22,6 +22,11 @@ Requirements for EndeavourOS / Arch Linux:
 
     sudo pacman -S xdg-utils
 
+  On a minimal Arch install without a full desktop, the window also needs
+  these packages (EndeavourOS desktops include them):
+
+    sudo pacman -S libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 libgl mesa wayland
+
   For "Use a Steam account", you need a terminal window program such as
   konsole, xfce4-terminal, gnome-terminal, or xterm. These are already
   installed with most desktop environments. SteamCMD opens there so you can

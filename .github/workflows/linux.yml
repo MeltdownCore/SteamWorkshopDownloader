@@ -27,7 +27,7 @@ jobs:
           pacman -Sy --noconfirm --needed archlinux-keyring
           pacman -Su --noconfirm --needed \
             git rust cargo pkgconf openssl ca-certificates \
-            libx11 libxcursor libxi libxrandr libxkbcommon wayland libgl \
+            libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland libgl \
             mesa xorg-server-xvfb xorg-xauth \
             lib32-glibc lib32-gcc-libs \
             tar gzip file

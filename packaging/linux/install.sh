@@ -36,3 +36,4 @@ echo
 echo "Requirements for SteamCMD on EndeavourOS / Arch:"
 echo "  Enable the multilib repository, then install: sudo pacman -S lib32-gcc-libs lib32-glibc"
 echo "  For Open folder: sudo pacman -S xdg-utils"
+echo "  Minimal Arch without a desktop also needs: libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 libgl mesa wayland"
