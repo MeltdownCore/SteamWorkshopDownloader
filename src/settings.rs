@@ -217,8 +217,13 @@ mod tests {
 
     #[test]
     fn resolves_absolute_typed_path() {
-        let p = resolve_user_path("  \"D:\\Mods\\Workshop Items\"  ");
-        assert_eq!(p, PathBuf::from("D:\\Mods\\Workshop Items"));
+        let absolute = if cfg!(windows) {
+            r"D:\Mods\Workshop Items"
+        } else {
+            "/mnt/Mods/Workshop Items"
+        };
+        let p = resolve_user_path(&format!("  \"{absolute}\"  "));
+        assert_eq!(p, PathBuf::from(absolute));
     }
 
     #[test]
