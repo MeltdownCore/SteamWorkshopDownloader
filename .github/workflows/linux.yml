@@ -1,0 +1,93 @@
+name: Linux build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch-linux:
+    name: Arch Linux (EndeavourOS base)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --user root
+    steps:
+      - name: Install packages
+        run: |
+          set -eux
+          if ! grep -q '^\[multilib\]' /etc/pacman.conf; then
+            printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+          fi
+          pacman -Sy --noconfirm --needed archlinux-keyring
+          pacman -Su --noconfirm --needed \
+            git rust cargo pkgconf openssl ca-certificates \
+            libx11 libxcursor libxi libxrandr libxkbcommon wayland libgl \
+            mesa xorg-server-xvfb xorg-xauth \
+            lib32-glibc lib32-gcc-libs \
+            tar gzip file
+
+      - uses: actions/checkout@v4
+
+      - name: Show tool versions
+        run: |
+          rustc --version
+          cargo --version
+          uname -a
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+
+      - name: Real download test (SteamCMD + Steam)
+        run: cargo test --lib --locked -- --ignored --test-threads=1 --nocapture
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Check binary dependencies
+        run: ldd target/release/steam-workshop-downloader || true
+
+      - name: Smoke test the window under Xvfb
+        run: |
+          set +e
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x900x24" \
+            timeout 8s ./target/release/steam-workshop-downloader > /tmp/wsd-gui.log 2>&1
+          status=$?
+          cat /tmp/wsd-gui.log
+          if [ "$status" -eq 124 ]; then
+            echo "App stayed running for 8 seconds under Xvfb."
+            exit 0
+          fi
+          echo "Unexpected exit status: $status"
+          exit 1
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="SteamWorkshopDownloader-linux-x86_64"
+          dir="dist/$name"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          cp target/release/steam-workshop-downloader "$dir/SteamWorkshopDownloader"
+          cp assets/icon.png "$dir/steam-workshop-downloader.png"
+          cp packaging/linux/steam-workshop-downloader.desktop "$dir/steam-workshop-downloader.desktop"
+          cp packaging/linux/install.sh "$dir/install.sh"
+          cp packaging/linux/README-linux.txt "$dir/README-linux.txt"
+          chmod 755 "$dir/SteamWorkshopDownloader" "$dir/install.sh"
+          chmod 644 "$dir/steam-workshop-downloader.png" "$dir/steam-workshop-downloader.desktop" "$dir/README-linux.txt"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          file "$dir/SteamWorkshopDownloader"
+          ls -l "dist/$name.tar.gz"
+          sha256sum "dist/$name.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SteamWorkshopDownloader-linux-x86_64
+          path: dist/SteamWorkshopDownloader-linux-x86_64.tar.gz
+          if-no-files-found: error

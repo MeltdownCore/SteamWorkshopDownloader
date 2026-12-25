@@ -15,8 +15,24 @@ use crate::workshop::{
     unique_output_dir, LookupErrorKind, WorkshopItem,
 };
 
-pub const STEAMCMD_ZIP_URL: &str =
-    "https://client-update.steamstatic.com/installer/steamcmd.zip";
+#[cfg(windows)]
+pub const STEAMCMD_URL: &str = "https://client-update.steamstatic.com/installer/steamcmd.zip";
+#[cfg(not(windows))]
+pub const STEAMCMD_URL: &str =
+    "https://client-update.steamstatic.com/installer/steamcmd_linux.tar.gz";
+
+/// Program that starts SteamCMD inside the app's SteamCMD folder.
+const STEAMCMD_PROGRAM: &str = if cfg!(windows) {
+    "steamcmd.exe"
+} else {
+    "steamcmd.sh"
+};
+
+const STEAMCMD_PART_NAME: &str = if cfg!(windows) {
+    "steamcmd.zip.part"
+} else {
+    "steamcmd_linux.tar.gz.part"
+};
 
 const LOG_NAMES: [&str; 4] = [
     "console_log.txt",
@@ -241,7 +257,7 @@ fn ensure_steamcmd(
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(DownloadEvent),
 ) -> Result<PathBuf, DownloadError> {
-    let exe = dir.join("steamcmd.exe");
+    let exe = dir.join(STEAMCMD_PROGRAM);
     if steamcmd_exe_ready(&exe) {
         return Ok(exe);
     }
@@ -251,11 +267,11 @@ fn ensure_steamcmd(
             ErrorKind::SteamCmdSetup,
             "Could not create the folder for SteamCMD.",
         )
-        .with_hint("Check that your local app data folder is writable.")
+        .with_hint("Check that the app data folder is writable.")
         .with_detail(err.to_string())
     })?;
 
-    // A previous interrupted unpack could leave a partial exe; remove it before extracting.
+    // A previous interrupted unpack could leave a partial program; remove it before extracting.
     let _ = fs::remove_file(&exe);
 
     emit(DownloadEvent::Stage {
@@ -277,7 +293,7 @@ fn ensure_steamcmd(
                 .with_detail(err.to_string())
         })?;
 
-    let mut response = client.get(STEAMCMD_ZIP_URL).send().map_err(|err| {
+    let mut response = client.get(STEAMCMD_URL).send().map_err(|err| {
         DownloadError::new(
             ErrorKind::SteamCmdSetup,
             "Could not download SteamCMD from Valve.",
@@ -296,10 +312,10 @@ fn ensure_steamcmd(
         .with_hint("Try again in a moment."));
     }
     let total = response.content_length().unwrap_or(0);
-    let zip_path = dir.join("steamcmd.zip.part");
-    let mut zip_file = File::create(&zip_path).map_err(|err| {
+    let archive_path = dir.join(STEAMCMD_PART_NAME);
+    let mut archive_file = File::create(&archive_path).map_err(|err| {
         DownloadError::new(ErrorKind::SteamCmdSetup, "Could not save SteamCMD to disk.")
-            .with_hint("Check that your local app data folder has free space and is writable.")
+            .with_hint("Check that the app data folder has free space and is writable.")
             .with_detail(err.to_string())
     })?;
 
@@ -308,12 +324,12 @@ fn ensure_steamcmd(
     let mut buf = [0u8; 32 * 1024];
     loop {
         if is_cancelled(cancel) {
-            drop(zip_file);
-            let _ = fs::remove_file(&zip_path);
+            drop(archive_file);
+            let _ = fs::remove_file(&archive_path);
             return Err(DownloadError::cancelled());
         }
         let n = response.read(&mut buf).map_err(|err| {
-            let _ = fs::remove_file(&zip_path);
+            let _ = fs::remove_file(&archive_path);
             DownloadError::new(ErrorKind::SteamCmdSetup, "The SteamCMD download was interrupted.")
                 .with_hint("Check your internet connection and try again.")
                 .with_detail(err.to_string())
@@ -321,8 +337,8 @@ fn ensure_steamcmd(
         if n == 0 {
             break;
         }
-        zip_file.write_all(&buf[..n]).map_err(|err| {
-            let _ = fs::remove_file(&zip_path);
+        archive_file.write_all(&buf[..n]).map_err(|err| {
+            let _ = fs::remove_file(&archive_path);
             DownloadError::new(ErrorKind::SteamCmdSetup, "Could not write the SteamCMD download.")
                 .with_detail(err.to_string())
         })?;
@@ -343,7 +359,7 @@ fn ensure_steamcmd(
             }
         }
     }
-    drop(zip_file);
+    drop(archive_file);
 
     emit(DownloadEvent::Stage {
         title: "Setting up SteamCMD".into(),
@@ -352,7 +368,7 @@ fn ensure_steamcmd(
     });
 
     // Unpack into a separate folder, check it, then swap it into place. A failed or interrupted
-    // unpack must never leave a half-written steamcmd.exe that later runs would trust.
+    // unpack must never leave a half-written SteamCMD program that later runs would trust.
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -362,19 +378,19 @@ fn ensure_steamcmd(
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&staging);
-    let unpack_result = extract_zip(&zip_path, &staging);
-    let _ = fs::remove_file(&zip_path);
+    let unpack_result = unpack_steamcmd(&archive_path, &staging);
+    let _ = fs::remove_file(&archive_path);
     if let Err(err) = unpack_result {
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
 
-    let staged_exe = staging.join("steamcmd.exe");
+    let staged_exe = staging.join(STEAMCMD_PROGRAM);
     if !steamcmd_exe_ready(&staged_exe) {
         let _ = fs::remove_dir_all(&staging);
         return Err(DownloadError::new(
             ErrorKind::SteamCmdSetup,
-            "The SteamCMD download did not contain a valid steamcmd.exe.",
+            "The SteamCMD download did not contain a valid SteamCMD program.",
         )
         .with_hint("Try again. If it still fails, delete the app's SteamCMD folder and retry."));
     }
@@ -409,15 +425,16 @@ fn ensure_steamcmd(
     if !steamcmd_exe_ready(&exe) {
         return Err(DownloadError::new(
             ErrorKind::SteamCmdSetup,
-            "SteamCMD was unpacked but steamcmd.exe is not ready.",
+            "SteamCMD was unpacked but its program is not ready.",
         )
         .with_hint("Try again. If it still fails, restart the app."));
     }
     Ok(exe)
 }
 
-/// Check that the file exists, is not empty, and starts like a Windows program.
+/// Check that SteamCMD exists, is not empty, and looks complete.
 /// This rejects a truncated leftover from an interrupted setup.
+#[cfg(windows)]
 fn steamcmd_exe_ready(exe: &Path) -> bool {
     let Ok(meta) = fs::metadata(exe) else {
         return false;
@@ -441,6 +458,120 @@ fn steamcmd_exe_ready(exe: &Path) -> bool {
     }
     let mut signature = [0u8; 4];
     file.read_exact(&mut signature).is_ok() && &signature == b"PE\0\0"
+}
+
+/// On Linux, SteamCMD is a small `steamcmd.sh` wrapper that runs the 32-bit `linux32/steamcmd`.
+#[cfg(not(windows))]
+fn steamcmd_exe_ready(exe: &Path) -> bool {
+    let script_ok = fs::metadata(exe)
+        .map(|meta| meta.is_file() && meta.len() >= 16)
+        .unwrap_or(false);
+    if !script_ok {
+        return false;
+    }
+    let Ok(mut script) = File::open(exe) else {
+        return false;
+    };
+    let mut shebang = [0u8; 2];
+    if script.read_exact(&mut shebang).is_err() || &shebang != b"#!" {
+        return false;
+    }
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let binary = dir.join("linux32").join("steamcmd");
+    let Ok(meta) = fs::metadata(&binary) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 64 {
+        return false;
+    }
+    let Ok(mut file) = File::open(&binary) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    if file.read_exact(&mut header).is_err() || &header != b"\x7fELF" {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let can_exec = |path: &Path| {
+            fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        };
+        if !can_exec(exe) || !can_exec(&binary) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Valve ships a zip for Windows and a tar.gz for Linux.
+fn unpack_steamcmd(archive_path: &Path, dest: &Path) -> Result<(), DownloadError> {
+    if cfg!(windows) {
+        extract_zip(archive_path, dest)
+    } else {
+        extract_tar_gz(archive_path, dest)
+    }
+}
+
+/// Unpack Valve's Linux SteamCMD `.tar.gz` archive.
+fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), DownloadError> {
+    let file = File::open(archive_path).map_err(|err| {
+        DownloadError::new(ErrorKind::SteamCmdSetup, "Could not open the SteamCMD download.")
+            .with_detail(err.to_string())
+    })?;
+    fs::create_dir_all(dest).map_err(|err| {
+        DownloadError::new(ErrorKind::SteamCmdSetup, "Could not unpack SteamCMD.")
+            .with_detail(err.to_string())
+    })?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive.entries().map_err(|err| {
+        DownloadError::new(ErrorKind::SteamCmdSetup, "The SteamCMD download was damaged.")
+            .with_hint("Try again to download it.")
+            .with_detail(err.to_string())
+    })?;
+    for entry in entries {
+        let mut entry = entry.map_err(|err| {
+            DownloadError::new(ErrorKind::SteamCmdSetup, "Could not read the SteamCMD archive.")
+                .with_detail(err.to_string())
+        })?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(DownloadError::new(
+                ErrorKind::SteamCmdSetup,
+                "The SteamCMD archive contained an unsupported entry.",
+            ));
+        }
+        let unpacked = entry.unpack_in(dest).map_err(|err| {
+            DownloadError::new(ErrorKind::SteamCmdSetup, "Could not unpack SteamCMD.")
+                .with_detail(err.to_string())
+        })?;
+        if !unpacked {
+            return Err(DownloadError::new(
+                ErrorKind::SteamCmdSetup,
+                "The SteamCMD archive contained an unsafe path.",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The wrapper script and the 32-bit program must be executable.
+        for relative in ["steamcmd.sh", "linux32/steamcmd"] {
+            let path = dest.join(relative);
+            if path.is_file() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).map_err(|err| {
+                    DownloadError::new(ErrorKind::SteamCmdSetup, "Could not unpack SteamCMD.")
+                        .with_detail(err.to_string())
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), DownloadError> {
@@ -564,11 +695,11 @@ fn run_steamcmd(
     };
 
     let (mut child, stdout_rx) = if is_account {
-        let child = spawn_console_command(&mut command).map_err(spawn_error)?;
+        let child = spawn_console_command(&mut command).map_err(|err| spawn_error(err, true))?;
         (child, None)
     } else {
         configure_anonymous_command(&mut command);
-        let mut child = command.spawn().map_err(|err| spawn_error(err))?;
+        let mut child = command.spawn().map_err(|err| spawn_error(err, false))?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -725,7 +856,16 @@ fn run_steamcmd(
                         // a longer gap for that hand-over instead of reporting an early failure.
                         let relaunch_may_follow = !saw_running
                             && (child_exit == Some(7) || relaunch_logged || filter.update_phase);
-                        if failed || !relaunch_may_follow || since.elapsed() >= Duration::from_secs(30)
+                        // On Linux, a terminal emulator can hand off the sign-in window and exit
+                        // before SteamCMD starts. Wait for SteamCMD to appear while time remains.
+                        let terminal_may_detach = cfg!(target_os = "linux")
+                            && is_account
+                            && !saw_running
+                            && !failed
+                            && since.elapsed() < Duration::from_secs(30);
+                        if failed
+                            || !(relaunch_may_follow || terminal_may_detach)
+                            || since.elapsed() >= Duration::from_secs(30)
                         {
                             break;
                         }
@@ -802,13 +942,17 @@ fn run_steamcmd(
     }
 }
 
-fn spawn_error(err: io::Error) -> DownloadError {
-    DownloadError::new(
-        ErrorKind::SteamCmdSetup,
-        "Could not start SteamCMD.",
-    )
-    .with_hint("Make sure Windows security did not block steamcmd.exe, then try again.")
-    .with_detail(err.to_string())
+fn spawn_error(err: io::Error, is_account: bool) -> DownloadError {
+    #[cfg(windows)]
+    let _ = is_account;
+    let hint = if is_account && cfg!(target_os = "linux") {
+        "Install a terminal emulator (for example xterm or konsole) for Steam sign-in, then try again."
+    } else {
+        "Make sure security software did not block SteamCMD, then try again."
+    };
+    DownloadError::new(ErrorKind::SteamCmdSetup, "Could not start SteamCMD.")
+        .with_hint(hint)
+        .with_detail(err.to_string())
 }
 
 fn configure_anonymous_command(command: &mut Command) {
@@ -831,7 +975,110 @@ fn spawn_console_command(command: &mut Command) -> io::Result<Child> {
     spawn_with_fresh_console(command, CREATE_NEW_CONSOLE)
 }
 
-#[cfg(not(windows))]
+/// On Linux, open SteamCMD in a terminal window so the user can type the password and
+/// Steam Guard code. The app never sees or saves those values.
+#[cfg(target_os = "linux")]
+fn spawn_console_command(command: &mut Command) -> io::Result<Child> {
+    use std::ffi::OsString;
+
+    #[derive(Clone, Copy)]
+    enum TerminalArgs {
+        DashE,    // terminal -e program args...
+        DashX,    // terminal -x program args...
+        DashDash, // terminal -- program args...
+        Direct,   // terminal program args...
+        WezTerm,  // wezterm start -- program args...
+    }
+
+    fn terminal_kind(program: &str) -> TerminalArgs {
+        let name = Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(program);
+        match name {
+            "xfce4-terminal" => TerminalArgs::DashX,
+            "gnome-terminal" | "kgx" | "ptyxis" | "console" => TerminalArgs::DashDash,
+            "kitty" | "foot" => TerminalArgs::Direct,
+            "wezterm" => TerminalArgs::WezTerm,
+            _ => TerminalArgs::DashE,
+        }
+    }
+
+    let program: OsString = command.get_program().to_os_string();
+    let args: Vec<OsString> = command.get_args().map(|arg| arg.to_os_string()).collect();
+    let cwd = command.get_current_dir().map(Path::to_path_buf);
+
+    let mut terminals: Vec<(OsString, TerminalArgs)> = Vec::new();
+    if let Some(term) = std::env::var_os("TERMINAL").filter(|term| !term.is_empty()) {
+        let name = term.to_string_lossy().into_owned();
+        terminals.push((term, terminal_kind(&name)));
+    }
+    for name in [
+        "konsole",
+        "xfce4-terminal",
+        "gnome-terminal",
+        "ptyxis",
+        "kgx",
+        "alacritty",
+        "kitty",
+        "foot",
+        "wezterm",
+        "xterm",
+        "qterminal",
+        "lxterminal",
+        "urxvt",
+        "tilix",
+    ] {
+        terminals.push((OsString::from(name), terminal_kind(name)));
+    }
+
+    let mut last_error = None;
+    for (terminal, kind) in terminals {
+        let mut launcher = Command::new(&terminal);
+        if let Some(dir) = &cwd {
+            launcher.current_dir(dir);
+        }
+        launcher
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match kind {
+            TerminalArgs::DashE => {
+                launcher.arg("-e").arg(&program).args(&args);
+            }
+            TerminalArgs::DashX => {
+                launcher.arg("-x").arg(&program).args(&args);
+            }
+            TerminalArgs::DashDash => {
+                launcher.arg("--").arg(&program).args(&args);
+            }
+            TerminalArgs::Direct => {
+                launcher.arg(&program).args(&args);
+            }
+            TerminalArgs::WezTerm => {
+                launcher.arg("start").arg("--").arg(&program).args(&args);
+            }
+        }
+        match launcher.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) => {
+                let fatal = err.kind() != io::ErrorKind::NotFound;
+                last_error = Some(err);
+                if fatal {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "No terminal emulator found. Install one, such as xterm or konsole.",
+        )
+    }))
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn spawn_console_command(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
@@ -1353,6 +1600,24 @@ fn classify_failure(combined: &str, is_account: bool, item_id: u64) -> DownloadE
     let lower = combined.to_ascii_lowercase();
     let has_any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
 
+    #[cfg(target_os = "linux")]
+    {
+        let missing_libs = has_any(&[
+            "error while loading shared libraries",
+            "cannot execute: required file not found",
+        ]) || (lower.contains("linux32/steamcmd") && lower.contains("no such file or directory"));
+        if missing_libs {
+            return DownloadError::new(
+                ErrorKind::SteamCmdSetup,
+                "SteamCMD needs 32-bit libraries that are not installed.",
+            )
+            .with_hint(
+                "On EndeavourOS/Arch, enable the multilib repository, then run: sudo pacman -S lib32-gcc-libs lib32-glibc",
+            )
+            .with_detail(format!("Item {item_id} was not downloaded."));
+        }
+    }
+
     if has_any(&["timeout", "timed out"]) {
         return DownloadError::new(
             ErrorKind::Timeout,
@@ -1669,7 +1934,49 @@ fn is_steamcmd_running(dir: &Path) -> bool {
     !steamcmd_pids_in_dir(dir).is_empty()
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn steamcmd_pids_in_dir(dir: &Path) -> Vec<u32> {
+    let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let own_pid = std::process::id();
+    let mut pids = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        if !exe.starts_with(&dir_canon) {
+            continue;
+        }
+        let is_steamcmd = exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.starts_with("steamcmd"))
+            .unwrap_or(false);
+        if is_steamcmd {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(unix)]
+fn is_steamcmd_running(dir: &Path) -> bool {
+    !steamcmd_pids_in_dir(dir).is_empty()
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn is_steamcmd_running(_dir: &Path) -> bool {
     false
 }
@@ -1694,7 +2001,22 @@ fn kill_steamcmd_processes(dir: &Path, main_pid: u32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn kill_steamcmd_processes(dir: &Path, main_pid: u32) {
+    let mut pids = steamcmd_pids_in_dir(dir);
+    if main_pid != 0 && !pids.contains(&main_pid) {
+        pids.push(main_pid);
+    }
+    for pid in pids {
+        // SIGKILL stops SteamCMD at once. It also stops the shell wrapper that was started
+        // for the job.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn kill_steamcmd_processes(_dir: &Path, _main_pid: u32) {}
 
 // ---------------------------------------------------------------------------
@@ -1767,6 +2089,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn steamcmd_exe_check_rejects_truncated_files() {
         let base = std::env::temp_dir().join(format!(
@@ -1792,6 +2115,108 @@ mod tests {
         fs::write(&path, &fake_pe).unwrap();
         assert!(steamcmd_exe_ready(&path));
 
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn steamcmd_program_check_requires_script_and_elf() {
+        let base = std::env::temp_dir().join(format!(
+            "wsd-linux-steamcmd-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("linux32")).unwrap();
+        let script = base.join("steamcmd.sh");
+        let binary = base.join("linux32").join("steamcmd");
+
+        fs::write(&script, b"#!/usr/bin/env bash\nexit 0\n").unwrap();
+        fs::write(&binary, b"").unwrap();
+        assert!(!steamcmd_exe_ready(&script));
+        fs::write(&binary, b"\x7fELF\0\0\0\0").unwrap();
+        assert!(!steamcmd_exe_ready(&script));
+
+        let mut fake_elf = vec![0u8; 80];
+        fake_elf[..4].copy_from_slice(b"\x7fELF");
+        fs::write(&binary, &fake_elf).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+            // The wrapper script must be executable too.
+            assert!(!steamcmd_exe_ready(&script));
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(steamcmd_exe_ready(&script));
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn extracts_steamcmd_tarball() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let base = std::env::temp_dir().join(format!(
+            "wsd-tar-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let archive_path = base.join("steamcmd_linux.tar.gz");
+        {
+            let file = File::create(&archive_path).unwrap();
+            let encoder = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+
+            let script = b"#!/usr/bin/env bash\necho ok\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(script.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "steamcmd.sh", &script[..])
+                .unwrap();
+
+            let mut fake_elf = vec![0u8; 80];
+            fake_elf[..4].copy_from_slice(b"\x7fELF");
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(fake_elf.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "linux32/steamcmd", &fake_elf[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let dest = base.join("out");
+        extract_tar_gz(&archive_path, &dest).unwrap();
+        assert_eq!(
+            fs::read(dest.join("steamcmd.sh")).unwrap(),
+            b"#!/usr/bin/env bash\necho ok\n"
+        );
+        assert!(dest.join("linux32").join("steamcmd").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dest.join("steamcmd.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "steamcmd.sh must be executable");
+        }
+        #[cfg(not(windows))]
+        assert!(steamcmd_exe_ready(&dest.join("steamcmd.sh")));
         fs::remove_dir_all(&base).unwrap();
     }
 

@@ -1,0 +1,35 @@
+Workshop Downloader for Linux (x86_64)
+
+Install (no root access needed):
+
+  tar -xzf SteamWorkshopDownloader-linux-x86_64.tar.gz
+  cd SteamWorkshopDownloader-linux-x86_64
+  ./install.sh
+
+Then start "Workshop Downloader" from your app menu, or run:
+
+  ~/.local/bin/SteamWorkshopDownloader
+
+You can also run ./SteamWorkshopDownloader directly from this folder.
+
+Requirements for EndeavourOS / Arch Linux:
+
+  SteamCMD is a 32-bit program. Enable the multilib repository and install:
+
+    sudo pacman -S lib32-gcc-libs lib32-glibc
+
+  For the "Open folder" button:
+
+    sudo pacman -S xdg-utils
+
+  For "Use a Steam account", you need a terminal window program such as
+  konsole, xfce4-terminal, gnome-terminal, or xterm. These are already
+  installed with most desktop environments. SteamCMD opens there so you can
+  type your password and Steam Guard code. This app never sees or saves them.
+
+The app downloads Valve's SteamCMD on first use into:
+
+  ~/.local/share/SteamWorkshopDownloader/steamcmd
+
+Files saved by the app stay in the folder you choose.
+The app is not affiliated with Valve Corporation.

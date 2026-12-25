@@ -15,9 +15,28 @@ pub struct Settings {
 
 /// Directory owned by the app for SteamCMD and settings.
 pub fn app_data_dir() -> PathBuf {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        if !local.is_empty() {
-            return PathBuf::from(local).join("SteamWorkshopDownloader");
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("SteamWorkshopDownloader");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+            if !data.is_empty() {
+                return PathBuf::from(data).join("SteamWorkshopDownloader");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("SteamWorkshopDownloader");
+            }
         }
     }
     std::env::temp_dir().join("SteamWorkshopDownloader")
@@ -56,12 +75,21 @@ pub fn save_settings(settings: &Settings) {
 pub fn default_save_dir() -> PathBuf {
     downloads_dir()
         .unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
+            home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("Downloads")
         })
         .join("Steam Workshop Items")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let key = "USERPROFILE";
+    #[cfg(not(windows))]
+    let key = "HOME";
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(windows)]
@@ -100,13 +128,51 @@ fn downloads_dir() -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn downloads_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"))
+    let home = home_dir()?;
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    if let Ok(text) = fs::read_to_string(config_home.join("user-dirs.dirs")) {
+        if let Some(dir) = parse_xdg_download_dir(&text, &home) {
+            return Some(dir);
+        }
+    }
+    Some(home.join("Downloads"))
+}
+
+/// Read `XDG_DOWNLOAD_DIR` from an XDG `user-dirs.dirs` file.
+#[cfg(any(not(windows), test))]
+fn parse_xdg_download_dir(text: &str, home: &Path) -> Option<PathBuf> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(value) = line.strip_prefix("XDG_DOWNLOAD_DIR=") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        if value.is_empty() || value == "$HOME" || value == "$HOME/" {
+            return None;
+        }
+        let path = if let Some(rel) = value.strip_prefix("$HOME/") {
+            home.join(rel)
+        } else {
+            PathBuf::from(value)
+        };
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Resolve a path typed by the user. Relative paths are resolved against the current folder.
+/// A leading `~/` (or `~`) means the user's home folder.
 pub fn resolve_user_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim().trim_matches('"');
-    let path = PathBuf::from(trimmed);
+    let path = expand_tilde(trimmed, home_dir().as_deref());
     if path.is_absolute() {
         path
     } else {
@@ -114,6 +180,18 @@ pub fn resolve_user_path(raw: &str) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     }
+}
+
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home {
+        if raw == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 /// True when `path` is an existing directory, or can be created as a directory.
@@ -157,6 +235,37 @@ mod tests {
         assert_eq!(
             default_save_dir().file_name().unwrap(),
             "Steam Workshop Items"
+        );
+    }
+
+    #[test]
+    fn expands_leading_tilde_with_home() {
+        let home = Path::new(if cfg!(windows) { r"C:\Users\me" } else { "/home/me" });
+        assert_eq!(expand_tilde("~", Some(home)), home.to_path_buf());
+        assert_eq!(
+            expand_tilde("~/Mods/Items", Some(home)),
+            home.join("Mods").join("Items")
+        );
+        assert_eq!(expand_tilde("~other/x", Some(home)), PathBuf::from("~other/x"));
+        assert_eq!(expand_tilde("~/Mods", None), PathBuf::from("~/Mods"));
+    }
+
+    #[test]
+    fn parses_xdg_download_dir() {
+        let home = PathBuf::from(if cfg!(windows) { r"C:\Users\me" } else { "/home/me" });
+        let text = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n";
+        assert_eq!(
+            parse_xdg_download_dir(text, &home),
+            Some(home.join("Downloads"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME/\"\n", &home),
+            None
+        );
+        let custom = if cfg!(windows) { r"C:\Mods" } else { "/mnt/games/Mods" };
+        assert_eq!(
+            parse_xdg_download_dir(&format!("XDG_DOWNLOAD_DIR=\"{custom}\"\n"), &home),
+            Some(PathBuf::from(custom))
         );
     }
 }

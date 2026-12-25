@@ -1,6 +1,6 @@
 [package]
 name = "steam-workshop-downloader"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Download a Steam Workshop item by link or ID and save it to a folder."
 
@@ -13,13 +13,18 @@ name = "steam-workshop-downloader"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+flate2 = "1"
 ico = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = "0.4"
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Com",
@@ -28,7 +33,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "s"

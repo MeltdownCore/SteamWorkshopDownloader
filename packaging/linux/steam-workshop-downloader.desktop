@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Workshop Downloader
+Comment=Save a Steam Workshop item to a folder you choose
+Exec=@EXEC@
+Icon=steam-workshop-downloader
+Terminal=false
+Categories=Utility;Network;
+StartupNotify=true

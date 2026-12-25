@@ -1,6 +1,6 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -49,6 +49,16 @@ const BUTTON_ACTIVE: Color32 = Color32::from_rgb(20, 33, 51);
 const TRACK: Color32 = Color32::from_rgb(32, 50, 73);
 const LOG_BG: Color32 = Color32::from_rgb(8, 15, 26);
 const LOG_TEXT: Color32 = Color32::from_rgb(167, 187, 208);
+
+#[cfg(windows)]
+const SAVE_DIR_HELP: &str = "Each item gets its own subfolder here. Use New folder in the Browse window to make a folder anywhere.";
+#[cfg(not(windows))]
+const SAVE_DIR_HELP: &str = "Each item gets its own subfolder here. Use Browse to choose a folder, or make a new folder there.";
+
+#[cfg(windows)]
+const ACCOUNT_HELP: &str = "For games that block anonymous Workshop downloads. SteamCMD opens in its own window for your password and Steam Guard code; this app never sees or saves them.";
+#[cfg(not(windows))]
+const ACCOUNT_HELP: &str = "For games that block anonymous Workshop downloads. SteamCMD opens in a terminal window for your password and Steam Guard code; this app never sees or saves them.";
 
 enum UiEvent {
     Download(DownloadEvent),
@@ -474,11 +484,7 @@ impl WorkshopApp {
             if let Some(err) = self.save_dir_error() {
                 helper(ui, ERROR, &err);
             } else {
-                helper(
-                    ui,
-                    MUTED,
-                    "Each item gets its own subfolder here. Use New folder in the Browse window to make a folder anywhere.",
-                );
+                helper(ui, MUTED, SAVE_DIR_HELP);
             }
 
             if browse_clicked {
@@ -530,11 +536,7 @@ impl WorkshopApp {
                 });
 
                 ui.add_space(2.0);
-                helper(
-                    ui,
-                    MUTED,
-                    "For games that block anonymous Workshop downloads. SteamCMD opens in its own window for your password and Steam Guard code; this app never sees or saves them.",
-                );
+                helper(ui, MUTED, ACCOUNT_HELP);
 
                 if self.use_account {
                     ui.add_space(6.0);
@@ -809,7 +811,7 @@ impl WorkshopApp {
                     )
                     .clicked()
                 {
-                    open_in_explorer(&outcome.output_dir);
+                    open_folder(&outcome.output_dir);
                 }
                 if ui
                     .add(
@@ -993,16 +995,18 @@ fn bold(size: f32) -> FontId {
 
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let (regular_path, bold_path) = system_font_files();
 
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe-ui".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+    if let Some(bytes) = regular_path.and_then(|path| std::fs::read(path).ok()) {
+        fonts.font_data.insert(
+            "app-ui-font".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
         if let Some(chain) = fonts.families.get_mut(&FontFamily::Proportional) {
-            chain.insert(0, "segoe-ui".to_owned());
+            chain.insert(0, "app-ui-font".to_owned());
         }
         if let Some(chain) = fonts.families.get_mut(&FontFamily::Monospace) {
-            chain.push("segoe-ui".to_owned());
+            chain.push("app-ui-font".to_owned());
         }
     }
 
@@ -1011,18 +1015,76 @@ fn install_fonts(ctx: &egui::Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+    if let Some(bytes) = bold_path.and_then(|path| std::fs::read(path).ok()) {
         fonts.font_data.insert(
-            "segoe-ui-semibold".to_owned(),
+            "app-ui-font-bold".to_owned(),
             Arc::new(egui::FontData::from_owned(bytes)),
         );
-        bold_chain.insert(0, "segoe-ui-semibold".to_owned());
+        bold_chain.insert(0, "app-ui-font-bold".to_owned());
     }
     fonts
         .families
         .insert(FontFamily::Name("bold".into()), bold_chain);
 
     ctx.set_fonts(fonts);
+}
+
+#[cfg(windows)]
+fn system_font_files() -> (Option<PathBuf>, Option<PathBuf>) {
+    (
+        Some(r"C:\Windows\Fonts\segoeui.ttf".into()),
+        Some(r"C:\Windows\Fonts\seguisb.ttf".into()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn system_font_files() -> (Option<PathBuf>, Option<PathBuf>) {
+    const PAIRS: [(&str, &str); 7] = [
+        (
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        ),
+        (
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+        ),
+        (
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        ),
+        (
+            "/usr/share/fonts/TTF/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/NotoSans-Bold.ttf",
+        ),
+        (
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        ),
+        (
+            "/usr/share/fonts/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/ubuntu/Ubuntu-B.ttf",
+        ),
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ),
+    ];
+    for (regular, bold) in PAIRS {
+        let regular = Path::new(regular);
+        if regular.is_file() {
+            let bold = Path::new(bold);
+            return (
+                Some(regular.to_path_buf()),
+                bold.is_file().then(|| bold.to_path_buf()),
+            );
+        }
+    }
+    (None, None)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn system_font_files() -> (Option<PathBuf>, Option<PathBuf>) {
+    (None, None)
 }
 
 fn install_style(ctx: &egui::Context) {
@@ -1346,8 +1408,17 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
-fn open_in_explorer(path: &Path) {
+#[cfg(windows)]
+fn open_folder(path: &Path) {
     let _ = ProcessCommand::new("explorer.exe").arg(path).spawn();
+}
+
+#[cfg(not(windows))]
+fn open_folder(path: &Path) {
+    // xdg-open is the usual desktop opener. gio is a fallback when xdg-utils is not installed.
+    if ProcessCommand::new("xdg-open").arg(path).spawn().is_err() {
+        let _ = ProcessCommand::new("gio").arg("open").arg(path).spawn();
+    }
 }
 
 fn main() -> eframe::Result {
