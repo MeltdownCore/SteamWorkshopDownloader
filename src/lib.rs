@@ -2,4 +2,5 @@
 
 pub mod downloader;
 pub mod settings;
+pub mod update;
 pub mod workshop;

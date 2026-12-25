@@ -93,7 +93,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn downloads_dir() -> Option<PathBuf> {
+pub fn downloads_dir() -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
@@ -127,7 +127,7 @@ fn downloads_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn downloads_dir() -> Option<PathBuf> {
+pub fn downloads_dir() -> Option<PathBuf> {
     let home = home_dir()?;
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())

@@ -19,6 +19,7 @@ use steam_workshop_downloader::settings::{
     default_save_dir, load_settings, path_looks_usable, resolve_user_path, save_settings,
     steamcmd_dir, Settings,
 };
+use steam_workshop_downloader::update::{self, ReleaseInfo, TargetOs, UpdateError, UpdateResult};
 use steam_workshop_downloader::workshop::{file_count, format_bytes, parse_input, WorkshopItem};
 
 // Palette
@@ -65,6 +66,41 @@ enum UiEvent {
     Done(Result<DownloadOutcome, DownloadError>),
 }
 
+enum UpdateEvent {
+    CheckDone(Result<ReleaseInfo, UpdateError>),
+    DownloadProgress { received: u64, total: Option<u64> },
+    DownloadDone(Result<UpdateResult, UpdateError>),
+}
+
+#[derive(Clone)]
+enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate { version: String },
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        target: TargetOs,
+        received: u64,
+        total: Option<u64>,
+    },
+    Installed { version: String },
+    Saved { target: TargetOs, path: PathBuf },
+    Error {
+        message: String,
+        hint: Option<String>,
+        release: Option<ReleaseInfo>,
+    },
+}
+
+enum UpdateAction {
+    Check,
+    OpenDialog,
+    Restart,
+    OpenFolder(PathBuf),
+    OpenRelease(String),
+}
+
 #[derive(Clone)]
 struct StageView {
     title: String,
@@ -101,6 +137,9 @@ struct WorkshopApp {
     logs: Vec<String>,
     show_log: bool,
     current_item: Option<WorkshopItem>,
+    update_status: UpdateStatus,
+    update_rx: Option<Receiver<UpdateEvent>>,
+    show_update_dialog: bool,
 }
 
 impl WorkshopApp {
@@ -134,6 +173,9 @@ impl WorkshopApp {
             logs: Vec::new(),
             show_log: false,
             current_item: None,
+            update_status: UpdateStatus::Idle,
+            update_rx: None,
+            show_update_dialog: false,
         }
     }
 
@@ -224,8 +266,175 @@ impl WorkshopApp {
         }
     }
 
+    fn update_busy(&self) -> bool {
+        matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        )
+    }
+
+    fn poll_update(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for event in events {
+            match event {
+                UpdateEvent::CheckDone(result) => {
+                    self.update_rx = None;
+                    match result {
+                        Ok(release) => {
+                            if release.is_newer_than_current() {
+                                self.update_status = UpdateStatus::Available(release);
+                            } else {
+                                self.update_status = UpdateStatus::UpToDate {
+                                    version: release.version,
+                                };
+                            }
+                        }
+                        Err(err) => {
+                            self.update_status = UpdateStatus::Error {
+                                message: err.message,
+                                hint: err.hint,
+                                release: None,
+                            };
+                        }
+                    }
+                }
+                UpdateEvent::DownloadProgress { received, total } => {
+                    if let UpdateStatus::Downloading {
+                        received: current,
+                        total: size,
+                        ..
+                    } = &mut self.update_status
+                    {
+                        *current = received;
+                        *size = total;
+                    }
+                }
+                UpdateEvent::DownloadDone(result) => {
+                    self.update_rx = None;
+                    let previous_release = match &self.update_status {
+                        UpdateStatus::Downloading { release, .. } => Some(release.clone()),
+                        _ => None,
+                    };
+                    match result {
+                        Ok(UpdateResult::Installed { version, .. }) => {
+                            self.update_status = UpdateStatus::Installed { version };
+                        }
+                        Ok(UpdateResult::Saved { target, path, .. }) => {
+                            self.update_status = UpdateStatus::Saved { target, path };
+                        }
+                        Err(err) => {
+                            self.update_status = UpdateStatus::Error {
+                                message: err.message,
+                                hint: err.hint,
+                                release: previous_release,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        if disconnected && self.update_rx.is_some() {
+            let previous_release = match &self.update_status {
+                UpdateStatus::Downloading { release, .. } => Some(release.clone()),
+                _ => None,
+            };
+            self.update_rx = None;
+            self.update_status = UpdateStatus::Error {
+                message: "The updater stopped unexpectedly.".into(),
+                hint: Some(
+                    "Try again. If it happens again, download the new version from GitHub.".into(),
+                ),
+                release: previous_release,
+            };
+        }
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.running || self.update_busy() {
+            return;
+        }
+        self.show_update_dialog = false;
+        self.update_status = UpdateStatus::Checking;
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = update::fetch_latest_release();
+            let _ = tx.send(UpdateEvent::CheckDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context, target: TargetOs) {
+        let UpdateStatus::Available(release) = self.update_status.clone() else {
+            return;
+        };
+        if self.running || self.update_busy() || release.asset_url(target).is_none() {
+            return;
+        }
+        self.show_update_dialog = false;
+        self.update_status = UpdateStatus::Downloading {
+            release: release.clone(),
+            target,
+            received: 0,
+            total: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let emit_tx = tx.clone();
+            let emit_ctx = ctx.clone();
+            let mut progress = move |received: u64, total: Option<u64>| {
+                let _ = emit_tx.send(UpdateEvent::DownloadProgress { received, total });
+                emit_ctx.request_repaint();
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                update::download_and_apply(&release, target, &mut progress)
+            }))
+            .unwrap_or_else(|_| {
+                Err(UpdateError::new(
+                    "Something unexpected went wrong in the updater.",
+                    Some("Try again. If it happens again, download the new version from GitHub."),
+                ))
+            });
+            let _ = tx.send(UpdateEvent::DownloadDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn restart_app(&mut self, ctx: &egui::Context) {
+        let spawned =
+            std::env::current_exe().and_then(|exe| ProcessCommand::new(exe).spawn().map(|_| ()));
+        match spawned {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(err) => {
+                self.update_status = UpdateStatus::Error {
+                    message: format!("Could not start the app again: {err}"),
+                    hint: Some("Start the app again by hand to use the new version.".into()),
+                    release: None,
+                };
+            }
+        }
+    }
+
     fn start_download(&mut self, ctx: &egui::Context) {
-        if self.running {
+        if self.running || self.update_busy() {
             return;
         }
         self.input_touched = true;
@@ -593,7 +802,13 @@ impl WorkshopApp {
             } else {
                 "Download item"
             };
-            if primary_button(ui, primary_w, 48.0, primary_label, !self.running) {
+            if primary_button(
+                ui,
+                primary_w,
+                48.0,
+                primary_label,
+                !self.running && !self.update_busy(),
+            ) {
                 start_requested = true;
             }
             if self.running {
@@ -634,6 +849,9 @@ impl WorkshopApp {
         }
 
         ui.add_space(12.0);
+        self.draw_updates_card(ui);
+
+        ui.add_space(12.0);
         helper(
             ui,
             MUTED,
@@ -671,6 +889,18 @@ impl WorkshopApp {
                             RichText::new("Uses Valve's SteamCMD")
                                 .size(11.5)
                                 .color(MUTED),
+                        );
+                    });
+                egui::Frame::new()
+                    .fill(ACCENT_SOFT)
+                    .stroke(Stroke::new(1.0_f32, ACCENT))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", update::CURRENT_VERSION))
+                                .font(bold(11.5))
+                                .color(ACCENT_LIGHT),
                         );
                     });
             });
@@ -917,11 +1147,365 @@ impl WorkshopApp {
                 });
         }
     }
+
+    fn draw_updates_card(&mut self, ui: &mut egui::Ui) {
+        let status = self.update_status.clone();
+        let can_act = !self.running && !self.update_busy();
+        let mut action: Option<UpdateAction> = None;
+
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let spacing = ui.spacing().item_spacing.x;
+                let button_w = 158.0;
+                let text_w = (ui.available_width() - button_w - spacing).max(170.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(text_w);
+                        match &status {
+                            UpdateStatus::Idle => {
+                                ui.label(RichText::new("App updates").font(bold(15.5)).color(TEXT));
+                                ui.add_space(2.0);
+                                helper(
+                                    ui,
+                                    MUTED,
+                                    &format!(
+                                        "Version {} · Check GitHub for the newest release.",
+                                        update::CURRENT_VERSION
+                                    ),
+                                );
+                            }
+                            UpdateStatus::Checking => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(15.0).color(ACCENT_LIGHT));
+                                    ui.label(
+                                        RichText::new("Checking for updates…")
+                                            .font(bold(15.5))
+                                            .color(TEXT),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                helper(ui, MUTED, "Looking for the newest GitHub release.");
+                            }
+                            UpdateStatus::UpToDate { version } => {
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui
+                                        .allocate_exact_size(Vec2::new(9.0, 16.0), Sense::hover());
+                                    ui.painter().circle_filled(rect.center(), 3.5, SUCCESS);
+                                    ui.label(
+                                        RichText::new("App updates").font(bold(15.5)).color(TEXT),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                let text = if version == update::CURRENT_VERSION {
+                                    format!(
+                                        "You have the newest version ({}).",
+                                        update::CURRENT_VERSION
+                                    )
+                                } else {
+                                    format!("You have the newest version. GitHub has {version}.")
+                                };
+                                helper(ui, MUTED, &text);
+                            }
+                            UpdateStatus::Available(release) => {
+                                ui.label(
+                                    RichText::new("Update available")
+                                        .font(bold(15.5))
+                                        .color(ACCENT_LIGHT),
+                                );
+                                ui.add_space(2.0);
+                                helper(
+                                    ui,
+                                    TEXT_SOFT,
+                                    &format!(
+                                        "Version {} is ready to download. You have {}.",
+                                        release.version,
+                                        update::CURRENT_VERSION
+                                    ),
+                                );
+                                ui.add_space(2.0);
+                                if ui
+                                    .link(
+                                        RichText::new("View release on GitHub")
+                                            .size(12.0)
+                                            .color(MUTED),
+                                    )
+                                    .clicked()
+                                {
+                                    action =
+                                        Some(UpdateAction::OpenRelease(release.html_url.clone()));
+                                }
+                            }
+                            UpdateStatus::Downloading {
+                                release,
+                                target,
+                                received,
+                                total,
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(15.0).color(ACCENT_LIGHT));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Downloading the {} version…",
+                                            target.label()
+                                        ))
+                                        .font(bold(15.5))
+                                        .color(TEXT),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                helper(
+                                    ui,
+                                    MUTED,
+                                    &update_progress_text(*received, *total, &release.version),
+                                );
+                            }
+                            UpdateStatus::Installed { version } => {
+                                ui.label(
+                                    RichText::new("Update installed")
+                                        .font(bold(15.5))
+                                        .color(SUCCESS),
+                                );
+                                ui.add_space(2.0);
+                                helper(
+                                    ui,
+                                    TEXT_SOFT,
+                                    &format!(
+                                        "Version {version} is in place. Restart the app to use it."
+                                    ),
+                                );
+                            }
+                            UpdateStatus::Saved { target, path } => {
+                                ui.label(
+                                    RichText::new("Update saved to Downloads")
+                                        .font(bold(15.5))
+                                        .color(TEXT),
+                                );
+                                ui.add_space(2.0);
+                                helper(
+                                    ui,
+                                    TEXT_SOFT,
+                                    &format!(
+                                        "The {} file is ready to install when you need it:",
+                                        target.label()
+                                    ),
+                                );
+                                helper(ui, MUTED, &path.display().to_string());
+                            }
+                            UpdateStatus::Error {
+                                message,
+                                hint,
+                                release,
+                            } => {
+                                ui.label(
+                                    RichText::new("Update failed")
+                                        .font(bold(15.5))
+                                        .color(ERROR),
+                                );
+                                ui.add_space(2.0);
+                                ui.add(
+                                    Label::new(RichText::new(message).size(12.5).color(TEXT_SOFT))
+                                        .wrap(),
+                                );
+                                if let Some(hint) = hint {
+                                    ui.add(
+                                        Label::new(RichText::new(hint).size(12.0).color(MUTED))
+                                            .wrap(),
+                                    );
+                                }
+                                if let Some(release) = release {
+                                    if ui
+                                        .link(
+                                            RichText::new("View release on GitHub")
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(UpdateAction::OpenRelease(
+                                            release.html_url.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = match &status {
+                        UpdateStatus::Idle => "Check for updates",
+                        UpdateStatus::Checking => "Checking…",
+                        UpdateStatus::UpToDate { .. } => "Check again",
+                        UpdateStatus::Available(_) => "Update…",
+                        UpdateStatus::Downloading { .. } => "Downloading…",
+                        UpdateStatus::Installed { .. } => "Restart app",
+                        UpdateStatus::Saved { .. } => "Open folder",
+                        UpdateStatus::Error { release, .. } => {
+                            if release.is_some() {
+                                "Update…"
+                            } else {
+                                "Try again"
+                            }
+                        }
+                    };
+                    let accent = matches!(
+                        status,
+                        UpdateStatus::Available(_)
+                            | UpdateStatus::Installed { .. }
+                            | UpdateStatus::Downloading { .. }
+                            | UpdateStatus::Error {
+                                release: Some(_),
+                                ..
+                            }
+                    );
+                    let enabled = match &status {
+                        UpdateStatus::Idle
+                        | UpdateStatus::UpToDate { .. }
+                        | UpdateStatus::Available(_)
+                        | UpdateStatus::Error { .. } => can_act,
+                        UpdateStatus::Installed { .. } | UpdateStatus::Saved { .. } => true,
+                        UpdateStatus::Checking | UpdateStatus::Downloading { .. } => false,
+                    };
+                    if action_button(ui, button_w, 40.0, label, accent, enabled) {
+                        action = match &status {
+                            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } => {
+                                Some(UpdateAction::Check)
+                            }
+                            UpdateStatus::Available(_) => Some(UpdateAction::OpenDialog),
+                            UpdateStatus::Installed { .. } => Some(UpdateAction::Restart),
+                            UpdateStatus::Saved { path, .. } => {
+                                Some(UpdateAction::OpenFolder(path.clone()))
+                            }
+                            UpdateStatus::Error { release, .. } => {
+                                if release.is_some() {
+                                    Some(UpdateAction::OpenDialog)
+                                } else {
+                                    Some(UpdateAction::Check)
+                                }
+                            }
+                            UpdateStatus::Checking | UpdateStatus::Downloading { .. } => None,
+                        };
+                    }
+                });
+            });
+
+            if let UpdateStatus::Downloading {
+                received, total, ..
+            } = &status
+            {
+                let progress = total
+                    .filter(|total| *total > 0)
+                    .map(|total| (*received as f32 / total as f32).clamp(0.0, 1.0));
+                ui.add_space(10.0);
+                progress_bar(ui, progress);
+            }
+        });
+
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            UpdateAction::Check => self.start_update_check(ui.ctx()),
+            UpdateAction::OpenDialog => {
+                if !self.running && !self.update_busy() {
+                    self.show_update_dialog = true;
+                }
+            }
+            UpdateAction::Restart => self.restart_app(ui.ctx()),
+            UpdateAction::OpenFolder(path) => open_folder(&path),
+            UpdateAction::OpenRelease(url) => open_url(&url),
+        }
+    }
+
+    fn draw_update_dialog(&mut self, ctx: &egui::Context) {
+        let release = match &self.update_status {
+            UpdateStatus::Available(release) => release.clone(),
+            UpdateStatus::Error {
+                release: Some(release),
+                ..
+            } => release.clone(),
+            _ => {
+                self.show_update_dialog = false;
+                return;
+            }
+        };
+
+        let mut chosen: Option<TargetOs> = None;
+        let mut cancel = false;
+        let frame = egui::Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::symmetric(22, 20));
+        let modal = egui::Modal::new(egui::Id::new("update_choice_dialog"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(170))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(
+                    RichText::new(format!("Version {} is available", release.version))
+                        .font(bold(19.0))
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Which version would you like to download?")
+                            .size(14.0)
+                            .color(TEXT_SOFT),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                for target in [TargetOs::Windows, TargetOs::Linux] {
+                    let available = release.asset_url(target).is_some();
+                    if target_card(ui, target, available) {
+                        chosen = Some(target);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "You have version {}.",
+                            update::CURRENT_VERSION
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Cancel").color(TEXT))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(92.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if modal.should_close() {
+            cancel = true;
+        }
+
+        if let Some(target) = chosen {
+            self.update_status = UpdateStatus::Available(release);
+            self.start_update_download(ctx, target);
+        } else if cancel {
+            self.show_update_dialog = false;
+        }
+    }
 }
 
 impl eframe::App for WorkshopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
+        self.poll_update();
 
         if self.first_frame {
             self.first_frame = false;
@@ -931,7 +1515,7 @@ impl eframe::App for WorkshopApp {
             self.focus_account_next = false;
             ctx.memory_mut(|memory| memory.request_focus(id_account()));
         }
-        if self.running {
+        if self.running || self.update_busy() {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
 
@@ -967,7 +1551,14 @@ impl eframe::App for WorkshopApp {
                     });
             });
 
-        if !self.running && (start_requested || (enter_pressed && text_field_focused)) {
+        if self.show_update_dialog {
+            self.draw_update_dialog(ctx);
+        }
+
+        if !self.running
+            && !self.update_busy()
+            && (start_requested || (enter_pressed && text_field_focused))
+        {
             self.start_download(ctx);
         }
     }
@@ -1271,6 +1862,110 @@ fn primary_button(
     .inner
 }
 
+fn action_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    label: &str,
+    accent: bool,
+    enabled: bool,
+) -> bool {
+    if accent {
+        primary_button(ui, width, height, label, enabled)
+    } else {
+        let text_color = if enabled { TEXT } else { MUTED };
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(label).font(bold(14.0)).color(text_color))
+                .corner_radius(CornerRadius::same(10))
+                .min_size(Vec2::new(width, height)),
+        )
+        .clicked()
+    }
+}
+
+fn update_progress_text(received: u64, total: Option<u64>, version: &str) -> String {
+    match total.filter(|total| *total > 0) {
+        Some(total) => format!(
+            "Version {version} · {} of {}",
+            format_bytes(received),
+            format_bytes(total)
+        ),
+        None => format!("Version {version} · {} downloaded", format_bytes(received)),
+    }
+}
+
+/// Clickable card in the update dialog for one of the two release files.
+fn target_card(ui: &mut egui::Ui, target: TargetOs, available: bool) -> bool {
+    let width = ui.available_width();
+    let height = 70.0;
+    let sense = if available {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let hovered = available && response.hovered();
+    let fill = if !available {
+        BUTTON_ACTIVE
+    } else if hovered {
+        BUTTON_HOVER
+    } else {
+        BUTTON_BG
+    };
+    let stroke = if hovered {
+        Stroke::new(1.5_f32, ACCENT)
+    } else if available {
+        Stroke::new(1.0_f32, BORDER)
+    } else {
+        Stroke::new(1.0_f32, BORDER_SOFT)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let left = rect.left() + 16.0;
+    painter.text(
+        egui::pos2(left, rect.top() + 21.0),
+        Align2::LEFT_CENTER,
+        target.label(),
+        bold(15.5),
+        if available { TEXT } else { MUTED },
+    );
+    if target == TargetOs::current() {
+        painter.text(
+            egui::pos2(rect.right() - 16.0, rect.top() + 21.0),
+            Align2::RIGHT_CENTER,
+            "This computer",
+            FontId::proportional(11.5),
+            if available { ACCENT_LIGHT } else { MUTED },
+        );
+    }
+    let detail = if !available {
+        format!("{} · Not in this release", target.asset_name())
+    } else if target == TargetOs::current() {
+        format!("{} · Installs automatically", target.asset_name())
+    } else {
+        format!("{} · Saves to Downloads", target.asset_name())
+    };
+    painter.text(
+        egui::pos2(left, rect.bottom() - 20.0),
+        Align2::LEFT_CENTER,
+        detail,
+        FontId::proportional(12.0),
+        if available { MUTED } else { HINT },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    available && response.clicked()
+}
+
 fn progress_bar(ui: &mut egui::Ui, progress: Option<f32>) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
@@ -1421,10 +2116,25 @@ fn open_folder(path: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn open_url(url: &str) {
+    let _ = ProcessCommand::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+}
+
+#[cfg(not(windows))]
+fn open_url(url: &str) {
+    if ProcessCommand::new("xdg-open").arg(url).spawn().is_err() {
+        let _ = ProcessCommand::new("gio").args(["open", url]).spawn();
+    }
+}
+
 fn main() -> eframe::Result {
+    update::cleanup_old_binary();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Workshop Downloader")
-        .with_inner_size([900.0, 880.0])
+        .with_inner_size([900.0, 940.0])
         .with_min_inner_size([700.0, 640.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
