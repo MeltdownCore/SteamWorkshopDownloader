@@ -28,7 +28,7 @@ jobs:
           pacman -Su --noconfirm --needed \
             git rust cargo pkgconf openssl ca-certificates \
             libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland libgl \
-            mesa xorg-server-xvfb xorg-xauth \
+            mesa xorg-server-xvfb xorg-xauth xdotool \
             lib32-glibc lib32-gcc-libs \
             tar gzip file
 
@@ -54,17 +54,39 @@ jobs:
 
       - name: Smoke test the window under Xvfb
         run: |
-          set +e
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x900x24" \
-            timeout 8s ./target/release/steam-workshop-downloader > /tmp/wsd-gui.log 2>&1
-          status=$?
-          cat /tmp/wsd-gui.log
-          if [ "$status" -eq 124 ]; then
-            echo "App stayed running for 8 seconds under Xvfb."
-            exit 0
-          fi
-          echo "Unexpected exit status: $status"
-          exit 1
+          set -euo pipefail
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x900x24" sh -c '
+            ./target/release/steam-workshop-downloader > /tmp/wsd-gui.log 2>&1 &
+            app=$!
+            found=0
+            tries=0
+            while [ "$tries" -lt 40 ]; do
+              if xdotool search --onlyvisible --name "Workshop Downloader" >/dev/null 2>&1; then
+                found=1
+                break
+              fi
+              if ! kill -0 "$app" 2>/dev/null; then
+                break
+              fi
+              tries=$((tries + 1))
+              sleep 0.25
+            done
+            if [ "$found" -ne 1 ]; then
+              cat /tmp/wsd-gui.log
+              kill "$app" 2>/dev/null || true
+              echo "No visible Workshop Downloader window appeared under Xvfb."
+              exit 1
+            fi
+            sleep 2
+            if ! kill -0 "$app" 2>/dev/null; then
+              cat /tmp/wsd-gui.log
+              echo "The app exited after opening its window."
+              exit 1
+            fi
+            kill "$app" 2>/dev/null || true
+            wait "$app" 2>/dev/null || true
+            echo "Found the visible Workshop Downloader window; the app stayed running under Xvfb."
+          '
 
       - name: Package
         run: |
@@ -84,6 +106,18 @@ jobs:
           file "$dir/SteamWorkshopDownloader"
           ls -l "dist/$name.tar.gz"
           sha256sum "dist/$name.tar.gz"
+
+      - name: Test the installer in a temporary home
+        run: |
+          set -euo pipefail
+          home=$(mktemp -d)
+          HOME="$home" XDG_DATA_HOME="$home/.local/share" sh dist/SteamWorkshopDownloader-linux-x86_64/install.sh > /dev/null
+          test -x "$home/.local/bin/SteamWorkshopDownloader"
+          test -f "$home/.local/share/applications/steam-workshop-downloader.desktop"
+          grep -qF "Exec=\"$home/.local/bin/SteamWorkshopDownloader\"" "$home/.local/share/applications/steam-workshop-downloader.desktop"
+          test -f "$home/.local/share/icons/hicolor/256x256/apps/steam-workshop-downloader.png"
+          rm -rf "$home"
+          echo "install.sh installed the program, menu entry, and icon."
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

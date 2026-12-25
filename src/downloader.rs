@@ -925,7 +925,12 @@ fn run_steamcmd(
                 last_size_poll = Instant::now();
             }
 
-            if child_exit.is_some() && last_process_poll.elapsed() >= Duration::from_millis(120) {
+            // In Linux account mode the child is the terminal emulator. It can stay open after
+            // SteamCMD exits, so watch SteamCMD processes while the terminal is still running.
+            let terminal_can_linger = cfg!(target_os = "linux") && is_account;
+            if (child_exit.is_some() || terminal_can_linger)
+                && last_process_poll.elapsed() >= Duration::from_millis(120)
+            {
                 let running = is_steamcmd_running(dir);
                 if running {
                     saw_running = true;
@@ -2082,6 +2087,23 @@ fn is_steamcmd_running(dir: &Path) -> bool {
 
 #[cfg(unix)]
 fn steamcmd_pids_in_dir(dir: &Path) -> Vec<u32> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn name_starts_with_steamcmd(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.starts_with("steamcmd"))
+            .unwrap_or(false)
+    }
+
+    fn is_shell(path: &Path) -> bool {
+        matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("sh" | "bash" | "dash" | "zsh" | "ksh" | "busybox")
+        )
+    }
+
     let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let own_pid = std::process::id();
     let mut pids = Vec::new();
@@ -2102,15 +2124,26 @@ fn steamcmd_pids_in_dir(dir: &Path) -> Vec<u32> {
         let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
             continue;
         };
-        if !exe.starts_with(&dir_canon) {
+        if exe.starts_with(&dir_canon) && name_starts_with_steamcmd(&exe) {
+            pids.push(pid);
             continue;
         }
-        let is_steamcmd = exe
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.starts_with("steamcmd"))
-            .unwrap_or(false);
-        if is_steamcmd {
+        // SteamCMD's steamcmd.sh wrapper is a shell script. Count it while it runs, so a
+        // relaunch gap does not look like SteamCMD has finished. The terminal launcher and
+        // the app itself do not have the script as their first argument.
+        if !is_shell(&exe) {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let mut args = cmdline.split(|byte| *byte == 0);
+        let _program = args.next();
+        let Some(script) = args.next().filter(|arg| !arg.is_empty()) else {
+            continue;
+        };
+        let script = Path::new(OsStr::from_bytes(script));
+        if script.starts_with(&dir_canon) && name_starts_with_steamcmd(script) {
             pids.push(pid);
         }
     }
@@ -2434,6 +2467,119 @@ mod tests {
         assert_eq!(report, "in=true\nout=true\nerr=true\n");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "helper process for account_mode_finishes_when_terminal_stays_open"]
+    fn linux_account_probe_child() {
+        if std::env::var_os("WSD_LINUX_ACCOUNT_PROBE").is_none() {
+            return;
+        }
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let dir = PathBuf::from(home)
+            .join("Steam")
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join("440")
+            .join("424242");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("probe.txt"), b"from the fake SteamCMD").unwrap();
+        thread::sleep(Duration::from_millis(600));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn account_mode_finishes_when_terminal_stays_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "wsd-account-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let steamcmd_dir = base.join("steamcmd");
+        let bin_dir = steamcmd_dir.join("linux32");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // The copied test program stands in for linux32/steamcmd. Its /proc/<pid>/exe path is
+        // inside the SteamCMD folder, so the app sees it as SteamCMD.
+        let fake_steamcmd = bin_dir.join("steamcmd");
+        fs::copy(std::env::current_exe().unwrap(), &fake_steamcmd).unwrap();
+        let script = steamcmd_dir.join("steamcmd.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nexec \"$(dirname \"$0\")/linux32/steamcmd\" --exact downloader::tests::linux_account_probe_child --ignored --nocapture\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A stand-in terminal: runs the command it is given, then stays open like a terminal
+        // window that does not close when SteamCMD exits.
+        let pid_file = base.join("terminal.pid");
+        let fake_terminal = base.join("fake-terminal.sh");
+        fs::write(
+            &fake_terminal,
+            "#!/bin/sh\nshift\nprintf '%s\\n' \"$$\" > \"$WSD_FAKE_TERMINAL_PIDFILE\"\n\"$@\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_terminal, fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("TERMINAL", &fake_terminal);
+        std::env::set_var("WSD_FAKE_TERMINAL_PIDFILE", &pid_file);
+        std::env::set_var("WSD_LINUX_ACCOUNT_PROBE", "1");
+
+        let options = DownloadOptions {
+            save_root: base.join("out"),
+            steamcmd_dir: steamcmd_dir.clone(),
+            account: Some("test-user".into()),
+        };
+        let item = WorkshopItem {
+            id: 424242,
+            app_id: 440,
+            title: "Account Test".into(),
+            file_size: None,
+            updated_at: None,
+        };
+        let cache_dirs = cache_dir_candidates(&steamcmd_dir, 440, 424242);
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = run_steamcmd(&script, &options, &item, &cache_dirs, &cancel, &mut |_| {});
+        let elapsed = started.elapsed();
+
+        // Stop the lingering stand-in terminal and clear the test-only variables.
+        if let Ok(pid) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid.trim().parse::<libc::pid_t>() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        std::env::remove_var("TERMINAL");
+        std::env::remove_var("WSD_FAKE_TERMINAL_PIDFILE");
+        std::env::remove_var("WSD_LINUX_ACCOUNT_PROBE");
+
+        let source_dir = result.expect("account mode should finish without closing the terminal");
+        assert!(
+            source_dir.starts_with(steamcmd_dir.join("home")),
+            "SteamCMD should use the private home, got {}",
+            source_dir.display()
+        );
+        assert_eq!(
+            fs::read(source_dir.join("probe.txt")).unwrap(),
+            b"from the fake SteamCMD"
+        );
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "account download should not wait for the terminal to close (took {elapsed:?})"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn parses_downloaded_path_from_output() {
         let output = "Success. Downloaded item 454118349 to \"/home/me/Steam/steamapps/workshop/content/440/454118349\" (28337245 bytes)\n";
@@ -2542,6 +2688,20 @@ mod tests {
                     .join("cp_glassworks_rc7a.bsp")
                     .is_file());
                 assert!(outcome.output_dir.starts_with(base.join("out")));
+                #[cfg(target_os = "linux")]
+                {
+                    // Linux SteamCMD normally writes to $HOME/Steam. The app gives it a private
+                    // HOME, so the success line must point inside the app's SteamCMD folder.
+                    let output = logs.join("\n");
+                    let downloaded = downloaded_path_from_logs(&output, 454118349).unwrap_or_else(|| {
+                        panic!("SteamCMD success line with the download path is missing: {logs:#?}")
+                    });
+                    assert!(
+                        downloaded.starts_with(options.steamcmd_dir.join("home")),
+                        "SteamCMD should use the app's private home, got {}",
+                        downloaded.display()
+                    );
+                }
                 // Cache item folders should be cleaned up after a successful copy.
                 for cache in cache_dir_candidates(&options.steamcmd_dir, 440, 454118349) {
                     assert!(!cache.exists(), "cache folder should be removed after copying");

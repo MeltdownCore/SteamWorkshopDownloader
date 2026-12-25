@@ -22,6 +22,14 @@ Requirements for EndeavourOS / Arch Linux:
 
     sudo pacman -S xdg-utils
 
+  For the "Browse..." button (EndeavourOS desktops already include this):
+
+    sudo pacman -S xdg-desktop-portal xdg-desktop-portal-gtk
+
+  If no desktop portal is available, zenity is used instead:
+
+    sudo pacman -S zenity
+
   On a minimal Arch install without a full desktop, the window also needs
   these packages (EndeavourOS desktops include them):
 
