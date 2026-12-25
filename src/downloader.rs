@@ -50,6 +50,9 @@ pub struct DownloadOptions {
     pub steamcmd_dir: PathBuf,
     /// Steam account name. `None` uses anonymous login and opens no extra window.
     pub account: Option<String>,
+    /// Folder to replace with the fresh download, used to update an item in place.
+    /// `None` creates a new folder inside `save_root`.
+    pub replace_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,20 +138,22 @@ impl std::fmt::Display for DownloadError {
 
 impl std::error::Error for DownloadError {}
 
-fn from_lookup(err: crate::workshop::LookupError) -> DownloadError {
-    let kind = match err.kind {
-        LookupErrorKind::InvalidInput => ErrorKind::InvalidInput,
-        LookupErrorKind::Network => ErrorKind::Network,
-        LookupErrorKind::NotFound => ErrorKind::NotFound,
-        LookupErrorKind::Collection => ErrorKind::Collection,
-        LookupErrorKind::NotWorkshopItem => ErrorKind::NotFound,
-    };
-    DownloadError {
-        kind,
-        message: err.message,
-        hint: err.hint,
-        needs_account: false,
-        detail: err.detail,
+impl From<crate::workshop::LookupError> for DownloadError {
+    fn from(err: crate::workshop::LookupError) -> Self {
+        let kind = match err.kind {
+            LookupErrorKind::InvalidInput => ErrorKind::InvalidInput,
+            LookupErrorKind::Network => ErrorKind::Network,
+            LookupErrorKind::NotFound => ErrorKind::NotFound,
+            LookupErrorKind::Collection => ErrorKind::Collection,
+            LookupErrorKind::NotWorkshopItem => ErrorKind::NotFound,
+        };
+        DownloadError {
+            kind,
+            message: err.message,
+            hint: err.hint,
+            needs_account: false,
+            detail: err.detail,
+        }
     }
 }
 
@@ -167,24 +172,34 @@ pub fn run_download(
     emit: &mut dyn FnMut(DownloadEvent),
 ) -> Result<DownloadOutcome, DownloadError> {
     emit(DownloadEvent::Checking);
-    let parsed = parse_input(raw_input).map_err(from_lookup)?;
-    let client = build_http_client().map_err(from_lookup)?;
+    let parsed = parse_input(raw_input).map_err(DownloadError::from)?;
+    let client = build_http_client().map_err(DownloadError::from)?;
 
     if is_cancelled(cancel) {
         return Err(DownloadError::cancelled());
     }
 
-    let item = lookup_item(&client, parsed.item_id).map_err(from_lookup)?;
+    let item = lookup_item(&client, parsed.item_id).map_err(DownloadError::from)?;
     if is_cancelled(cancel) {
         return Err(DownloadError::cancelled());
     }
+    run_download_item(&item, options, cancel, emit)
+}
+
+/// Download one item whose details are already known: get SteamCMD, download, copy, clean up.
+pub fn run_download_item(
+    item: &WorkshopItem,
+    options: &DownloadOptions,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(DownloadEvent),
+) -> Result<DownloadOutcome, DownloadError> {
     emit(DownloadEvent::Item(item.clone()));
     emit(DownloadEvent::Log(format!(
         "Workshop item: {} (item {}, game {})",
         item.title, item.id, item.app_id
     )));
 
-    let exe = ensure_steamcmd(&client, &options.steamcmd_dir, cancel, emit)?;
+    let exe = ensure_steamcmd(&options.steamcmd_dir, cancel, emit)?;
     if is_cancelled(cancel) {
         return Err(DownloadError::cancelled());
     }
@@ -194,7 +209,7 @@ pub fn run_download(
         clear_cache_dir(cache_dir)?;
     }
 
-    let source_dir = match run_steamcmd(&exe, options, &item, &cache_dirs, cancel, emit) {
+    let source_dir = match run_steamcmd(&exe, options, item, &cache_dirs, cancel, emit) {
         Ok(source_dir) => source_dir,
         Err(err) => {
             // Do not leave a half-downloaded cache folder behind.
@@ -218,9 +233,10 @@ pub fn run_download(
     }
 
     let copy_result = copy_to_destination(
-        &item,
+        item,
         &source_dir,
         &options.save_root,
+        options.replace_dir.as_deref(),
         source_bytes,
         cancel,
         emit,
@@ -347,7 +363,6 @@ fn downloaded_path_from_logs(combined: &str, item_id: u64) -> Option<PathBuf> {
 }
 
 fn ensure_steamcmd(
-    _api_client: &reqwest::blocking::Client,
     dir: &Path,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(DownloadEvent),
@@ -1839,33 +1854,44 @@ fn classify_failure(combined: &str, is_account: bool, item_id: u64) -> DownloadE
     ))
 }
 
-/// Copy the cached item into a safe new folder. The copy goes into a temporary folder first
+/// Copy the cached item into a safe folder. The copy goes into a temporary folder first
 /// so a cancelled or failed copy never leaves a half-written item folder.
+///
+/// With `replace_dir`, the fresh copy replaces that folder (same name, same place) after the
+/// copy is complete, so an updated item keeps its folder. Without it, a new folder with a
+/// unique name is created inside `save_root`.
 fn copy_to_destination(
     item: &WorkshopItem,
     source_dir: &Path,
     save_root: &Path,
+    replace_dir: Option<&Path>,
     total_bytes: u64,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(DownloadEvent),
 ) -> Result<DownloadOutcome, DownloadError> {
     let mut last_stage: Option<StageKey> = None;
-    send_stage(
-        emit,
-        &mut last_stage,
-        "Copying files",
-        &format!("Creating a folder in {}…", save_root.display()),
-        Some(0.0),
-    );
+    let start_detail = match replace_dir {
+        Some(dir) => format!("Updating {}…", dir.display()),
+        None => format!("Creating a folder in {}…", save_root.display()),
+    };
+    send_stage(emit, &mut last_stage, "Copying files", &start_detail, Some(0.0));
 
-    fs::create_dir_all(save_root).map_err(|err| destination_error(save_root, err))?;
+    // Work in the folder that will hold the result, so the final rename stays on one drive.
+    let work_parent: PathBuf = match replace_dir {
+        Some(dir) => dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| save_root.to_path_buf()),
+        None => save_root.to_path_buf(),
+    };
+    fs::create_dir_all(&work_parent).map_err(|err| destination_error(&work_parent, err))?;
 
     let base_name = output_folder_name(&item.title, item.id);
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let partial_dir = save_root.join(format!(
+    let partial_dir = work_parent.join(format!(
         ".workshop-downloader-partial-{}-{}-{}",
         item.id,
         std::process::id(),
@@ -1876,7 +1902,7 @@ fn copy_to_destination(
     }
 
     let copy_result = (|| -> Result<(u64, u64, PathBuf), DownloadError> {
-        fs::create_dir_all(&partial_dir).map_err(|err| destination_error(save_root, err))?;
+        fs::create_dir_all(&partial_dir).map_err(|err| destination_error(&work_parent, err))?;
         let mut copied_bytes = 0u64;
         let mut copied_files = 0u64;
         let mut last_emit = Instant::now();
@@ -1903,6 +1929,11 @@ fn copy_to_destination(
                 }
             },
         )?;
+
+        if let Some(target) = replace_dir {
+            let final_dir = replace_folder(&partial_dir, target, item.id, unique)?;
+            return Ok((copied_files, copied_bytes, final_dir));
+        }
 
         // Pick the name right before each rename attempt. If another folder took that name, or
         // antivirus briefly holds a file, pick a fresh name and try again.
@@ -1935,6 +1966,55 @@ fn copy_to_destination(
             Err(err)
         }
     }
+}
+
+/// Put a finished copy in place of an old item folder. The old folder is kept under a hidden
+/// name until the new one is in place, and is restored if the swap fails.
+fn replace_folder(
+    partial_dir: &Path,
+    target: &Path,
+    item_id: u64,
+    unique: u128,
+) -> Result<PathBuf, DownloadError> {
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| destination_error(parent, err))?;
+    let backup = parent.join(format!(
+        ".workshop-downloader-old-{}-{}-{}",
+        item_id,
+        std::process::id(),
+        unique
+    ));
+    let had_old = target.exists();
+    if had_old {
+        rename_with_retry(target, &backup).map_err(|err| destination_error(parent, err))?;
+    }
+    if let Err(err) = rename_with_retry(partial_dir, target) {
+        if had_old {
+            let _ = rename_with_retry(&backup, target);
+        }
+        return Err(destination_error(parent, err));
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(target.to_path_buf())
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut last: Option<io::Error> = None;
+    for attempt in 0..4 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last = Some(err);
+                thread::sleep(Duration::from_millis(if attempt == 0 { 150 } else { 70 }));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("Could not rename the item folder.")))
 }
 
 fn destination_error(save_root: &Path, err: io::Error) -> DownloadError {
@@ -2537,6 +2617,7 @@ mod tests {
             save_root: base.join("out"),
             steamcmd_dir: steamcmd_dir.clone(),
             account: Some("test-user".into()),
+            replace_dir: None,
         };
         let item = WorkshopItem {
             id: 424242,
@@ -2643,15 +2724,82 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut events = Vec::new();
         let mut emit = |event: DownloadEvent| events.push(event);
-        let outcome = copy_to_destination(&item, &source, &dest, 9, &cancel, &mut emit).unwrap();
+        let outcome =
+            copy_to_destination(&item, &source, &dest, None, 9, &cancel, &mut emit).unwrap();
         assert_eq!(outcome.files, 2);
         assert_eq!(outcome.bytes, 9);
         assert_eq!(outcome.output_dir.file_name().unwrap(), "Test Item (42)");
         assert_eq!(fs::read(outcome.output_dir.join("one.txt")).unwrap(), b"hello");
         assert!(outcome.output_dir.join("nested").join("two.bin").is_file());
 
-        let second = copy_to_destination(&item, &source, &dest, 9, &cancel, &mut emit).unwrap();
+        let second =
+            copy_to_destination(&item, &source, &dest, None, 9, &cancel, &mut emit).unwrap();
         assert_eq!(second.output_dir.file_name().unwrap(), "Test Item (42) (2)");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn copy_replaces_an_existing_folder_in_place() {
+        let base = std::env::temp_dir().join(format!(
+            "wsd-copy-replace-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = base.join("source");
+        let dest = base.join("dest");
+        let existing = dest.join("Test Item (42)");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("fresh.txt"), b"new files").unwrap();
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("old.txt"), b"old files").unwrap();
+
+        let item = WorkshopItem {
+            id: 42,
+            app_id: 440,
+            title: "Test Item".into(),
+            file_size: Some(9),
+            updated_at: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut emit = |_event: DownloadEvent| {};
+        let outcome = copy_to_destination(
+            &item,
+            &source,
+            &dest,
+            Some(&existing),
+            9,
+            &cancel,
+            &mut emit,
+        )
+        .unwrap();
+        assert_eq!(outcome.output_dir, existing);
+        assert_eq!(fs::read(existing.join("fresh.txt")).unwrap(), b"new files");
+        assert!(!existing.join("old.txt").exists(), "old files must be gone");
+
+        // No duplicate folder and no hidden work folders are left behind.
+        let names: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["Test Item (42)".to_string()]);
+
+        // Replacing a folder that no longer exists recreates it.
+        fs::remove_dir_all(&existing).unwrap();
+        let again = copy_to_destination(
+            &item,
+            &source,
+            &dest,
+            Some(&existing),
+            9,
+            &cancel,
+            &mut emit,
+        )
+        .unwrap();
+        assert_eq!(again.output_dir, existing);
+        assert!(existing.join("fresh.txt").is_file());
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2664,6 +2812,7 @@ mod tests {
             save_root: base.join("out"),
             steamcmd_dir: base.join("steamcmd"),
             account: None,
+            replace_dir: None,
         };
         let cancel = AtomicBool::new(false);
         let mut logs = Vec::new();

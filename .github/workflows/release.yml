@@ -1,0 +1,245 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (for example v1.3.0). Leave empty to build the current Cargo.toml version without publishing."
+        required: false
+        type: string
+      publish:
+        description: "Create or update the GitHub release for the tag. The tag must already exist."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version check
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against Cargo.toml
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            publish="true"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            publish="$INPUT_PUBLISH"
+          else
+            tag="v${cargo_version}"
+            publish="false"
+          fi
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "Tag $tag must start with v (for example v1.3.0)."
+              exit 1
+              ;;
+          esac
+          version="${tag#v}"
+          if [ "$version" != "$cargo_version" ]; then
+            echo "Tag version $version does not match Cargo.toml version $cargo_version. Bump Cargo.toml first."
+            exit 1
+          fi
+          if [ "$publish" = "true" ]; then
+            if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+              echo "Tag $tag does not exist on origin."
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Release $tag (version $version), publish=$publish"
+
+  windows:
+    name: Windows release file
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Unit tests
+        shell: bash
+        run: cargo test --lib --locked --target x86_64-pc-windows-gnu
+
+      - name: Build release exe, set icon and version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/steam-workshop-downloader.exe dist/SteamWorkshopDownloader.exe
+          curl -fsSL -o rcedit-x64.exe https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe
+          ./rcedit-x64.exe dist/SteamWorkshopDownloader.exe \
+            --set-icon assets/icon.ico \
+            --set-file-version "${VERSION}.0" \
+            --set-product-version "${VERSION}.0" \
+            --set-version-string ProductName "Workshop Downloader" \
+            --set-version-string FileDescription "Steam Workshop Downloader" \
+            --set-version-string LegalCopyright "Not affiliated with Valve Corporation" \
+            --set-version-string OriginalFilename "SteamWorkshopDownloader.exe"
+          rm -f rcedit-x64.exe
+          ls -l dist/SteamWorkshopDownloader.exe
+          sha256sum dist/SteamWorkshopDownloader.exe
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/SteamWorkshopDownloader.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux release file
+    needs: version
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --user root
+    steps:
+      - name: Install packages
+        run: |
+          set -eux
+          pacman -Sy --noconfirm --needed archlinux-keyring
+          pacman -Su --noconfirm --needed \
+            git rust cargo pkgconf openssl ca-certificates \
+            libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland libgl \
+            tar gzip file
+
+      - uses: actions/checkout@v4
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="SteamWorkshopDownloader-linux-x86_64"
+          dir="dist/$name"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          cp target/release/steam-workshop-downloader "$dir/SteamWorkshopDownloader"
+          cp assets/icon.png "$dir/steam-workshop-downloader.png"
+          cp packaging/linux/steam-workshop-downloader.desktop "$dir/steam-workshop-downloader.desktop"
+          cp packaging/linux/install.sh "$dir/install.sh"
+          cp packaging/linux/README-linux.txt "$dir/README-linux.txt"
+          chmod 755 "$dir/SteamWorkshopDownloader" "$dir/install.sh"
+          chmod 644 "$dir/steam-workshop-downloader.png" "$dir/steam-workshop-downloader.desktop" "$dir/README-linux.txt"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          file "$dir/SteamWorkshopDownloader"
+          ls -l "dist/$name.tar.gz"
+          sha256sum "dist/$name.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/SteamWorkshopDownloader-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [version, windows, linux]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect files and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp artifacts/release-windows/SteamWorkshopDownloader.exe dist/
+          cp artifacts/release-linux/SteamWorkshopDownloader-linux-x86_64.tar.gz dist/
+          cd dist
+          sha256sum SteamWorkshopDownloader.exe SteamWorkshopDownloader-linux-x86_64.tar.gz | tee SHA256SUMS.txt
+
+      - name: Build release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          awk -v ver="$VERSION" '
+            index($0, "## " ver) == 1 { found = 1; next }
+            found && index($0, "## ") == 1 { exit }
+            found { print }
+          ' CHANGELOG.md > notes-body.md
+          if [ ! -s notes-body.md ]; then
+            echo "CHANGELOG.md has no section for $VERSION."
+            exit 1
+          fi
+          windows_sha=$(sed -n 's/^\([0-9a-f]\{64\}\)  SteamWorkshopDownloader\.exe$/\1/p' dist/SHA256SUMS.txt)
+          linux_sha=$(sed -n 's/^\([0-9a-f]\{64\}\)  SteamWorkshopDownloader-linux-x86_64\.tar\.gz$/\1/p' dist/SHA256SUMS.txt)
+          if [ -z "$windows_sha" ] || [ -z "$linux_sha" ]; then
+            echo "Could not read the SHA-256 checksums."
+            exit 1
+          fi
+          {
+            cat notes-body.md
+            printf '\n## Downloads\n\n| System | File |\n| --- | --- |\n| Windows (64-bit) | `SteamWorkshopDownloader.exe` |\n| Linux (x86_64) | `SteamWorkshopDownloader-linux-x86_64.tar.gz` |\n\n'
+            printf 'Linux: extract the archive, then run `./install.sh` (or run `./SteamWorkshopDownloader` from the extracted folder). See `README-linux.txt` in the archive for dependencies.\n\n'
+            printf '## Checksums (SHA-256)\n\n- `SteamWorkshopDownloader.exe`: `%s`\n- `SteamWorkshopDownloader-linux-x86_64.tar.gz`: `%s`\n\n' "$windows_sha" "$linux_sha"
+            printf "The app downloads items with Valve's SteamCMD and is not affiliated with Valve Corporation.\n"
+          } > notes.md
+          cat notes.md
+
+      - name: Create or update the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/SteamWorkshopDownloader.exe dist/SteamWorkshopDownloader-linux-x86_64.tar.gz --clobber
+            gh release edit "$TAG" --title "Workshop Downloader $TAG" --notes-file notes.md
+            echo "Updated release $TAG."
+          else
+            gh release create "$TAG" dist/SteamWorkshopDownloader.exe dist/SteamWorkshopDownloader-linux-x86_64.tar.gz --verify-tag --title "Workshop Downloader $TAG" --notes-file notes.md
+            echo "Created release $TAG."
+          fi

@@ -5,12 +5,33 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub save_dir: Option<String>,
     #[serde(default)]
     pub account_name: String,
+    /// Also copy each downloaded item into the Steam Workshop folder.
+    #[serde(default)]
+    pub install_to_steam: bool,
+    /// Check GitHub for a newer app version when the app starts.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            save_dir: None,
+            account_name: String::new(),
+            install_to_steam: false,
+            auto_check_updates: true,
+        }
+    }
 }
 
 /// Directory owned by the app for SteamCMD and settings.

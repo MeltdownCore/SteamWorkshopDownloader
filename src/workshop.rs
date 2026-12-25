@@ -1,5 +1,6 @@
 //! Workshop link parsing, item metadata lookup, and folder naming.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,6 +10,15 @@ pub const DETAILS_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 pub const COLLECTION_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/";
+
+/// Most links or IDs that one paste may hold.
+pub const MAX_INPUTS: usize = 100;
+/// Most items one download run may hold. Larger collections are cut at this point.
+pub const MAX_PLAN_ITEMS: usize = 200;
+/// How deep nested collections are followed.
+const MAX_COLLECTION_DEPTH: usize = 4;
+/// Items per `GetPublishedFileDetails` request.
+const DETAILS_BATCH: usize = 50;
 
 /// A Workshop input that has been checked locally. `item_id` is the published file ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +35,24 @@ pub struct WorkshopItem {
     pub title: String,
     pub file_size: Option<u64>,
     pub updated_at: Option<u64>,
+}
+
+/// A Workshop collection that was found in the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionInfo {
+    pub id: u64,
+    pub title: String,
+    /// Number of items this collection added to the plan.
+    pub item_count: usize,
+}
+
+/// Everything a raw input text will download: items in order, plus the collections found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPlan {
+    pub items: Vec<WorkshopItem>,
+    pub collections: Vec<CollectionInfo>,
+    /// Collection entries that are not in the plan: hidden, removed, or past the item limit.
+    pub skipped: usize,
 }
 
 /// Why a Workshop input or metadata lookup could not be used.
@@ -453,8 +481,10 @@ struct DetailsEnvelope {
     publishedfiledetails: Vec<PublishedFileDetail>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct PublishedFileDetail {
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    publishedfileid: Option<u64>,
     #[serde(default)]
     result: Option<i32>,
     #[serde(default)]
@@ -503,10 +533,366 @@ struct CollectionEnvelope {
     collectiondetails: Vec<CollectionDetail>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct CollectionDetail {
     #[serde(default)]
     result: Option<i32>,
+    #[serde(default)]
+    children: Vec<CollectionChild>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CollectionChild {
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    publishedfileid: Option<u64>,
+    /// 0 = item, 2 = nested collection.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    filetype: Option<u64>,
+}
+
+/// Split pasted text into tokens. Whitespace, newlines, commas, and semicolons separate links.
+pub fn split_input_tokens(raw: &str) -> Vec<&str> {
+    raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Parse one or more links or item IDs from pasted text. Duplicate IDs are removed.
+pub fn parse_input_list(raw: &str) -> Result<Vec<ParsedInput>, LookupError> {
+    let tokens = split_input_tokens(raw);
+    if tokens.is_empty() {
+        return Err(LookupError::new(
+            LookupErrorKind::InvalidInput,
+            "Paste a Steam Workshop link or item ID.",
+        ));
+    }
+    if tokens.len() > MAX_INPUTS {
+        return Err(LookupError::new(
+            LookupErrorKind::InvalidInput,
+            format!(
+                "Too many links at once ({}). Paste up to {MAX_INPUTS} links in one download.",
+                tokens.len()
+            ),
+        ));
+    }
+    let multiple = tokens.len() > 1;
+    let mut seen = HashSet::new();
+    let mut inputs = Vec::new();
+    for token in tokens {
+        let parsed = parse_input(token).map_err(|err| {
+            if multiple && err.kind == LookupErrorKind::InvalidInput {
+                LookupError {
+                    kind: err.kind,
+                    message: format!(
+                        "“{}” is not a Workshop link or item ID.",
+                        shorten_token(token)
+                    ),
+                    hint: Some(
+                        "Put one item or collection link, or one numeric item ID, on each line."
+                            .into(),
+                    ),
+                    detail: err.detail,
+                }
+            } else {
+                err
+            }
+        })?;
+        if seen.insert(parsed.item_id) {
+            inputs.push(parsed);
+        }
+    }
+    Ok(inputs)
+}
+
+fn shorten_token(token: &str) -> String {
+    let mut chars = token.chars();
+    let head: String = chars.by_ref().take(36).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn steam_network_error(err: reqwest::Error) -> LookupError {
+    LookupError::new(
+        LookupErrorKind::Network,
+        "Could not reach Steam. Check your internet connection and try again.",
+    )
+    .with_detail(err.to_string())
+}
+
+fn unexpected_reply(err: impl std::fmt::Display) -> LookupError {
+    LookupError::new(
+        LookupErrorKind::Network,
+        "Steam sent an unexpected reply. Try again in a moment.",
+    )
+    .with_detail(err.to_string())
+}
+
+fn steam_http_error(status: reqwest::StatusCode) -> LookupError {
+    LookupError::new(
+        LookupErrorKind::Network,
+        format!(
+            "Steam returned an error (HTTP {}). Try again in a moment.",
+            status.as_u16()
+        ),
+    )
+}
+
+fn parse_collection_children(text: &str) -> Result<Option<Vec<CollectionChild>>, serde_json::Error> {
+    let parsed: CollectionResponse = serde_json::from_str(text)?;
+    Ok(parsed
+        .response
+        .collectiondetails
+        .into_iter()
+        .next()
+        .and_then(|detail| (detail.result == Some(1)).then_some(detail.children)))
+}
+
+/// Fetch the children of a collection. `None` means the ID is not a collection.
+fn fetch_collection_children(
+    client: &reqwest::blocking::Client,
+    collection_id: u64,
+) -> Result<Option<Vec<CollectionChild>>, LookupError> {
+    let body = format!("collectioncount=1&publishedfileids[0]={collection_id}");
+    let response = client
+        .post(COLLECTION_URL)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .map_err(steam_network_error)?;
+    if !response.status().is_success() {
+        return Err(steam_http_error(response.status()));
+    }
+    let text = response.text().map_err(unexpected_reply)?;
+    parse_collection_children(&text).map_err(unexpected_reply)
+}
+
+fn parse_items_details(text: &str) -> Result<Vec<PublishedFileDetail>, serde_json::Error> {
+    let parsed: DetailsResponse = serde_json::from_str(text)?;
+    Ok(parsed.response.publishedfiledetails)
+}
+
+/// Fetch details for several items, in requests of up to `DETAILS_BATCH` IDs.
+fn fetch_items_details(
+    client: &reqwest::blocking::Client,
+    ids: &[u64],
+) -> Result<Vec<PublishedFileDetail>, LookupError> {
+    let mut all = Vec::new();
+    for chunk in ids.chunks(DETAILS_BATCH) {
+        let mut body = format!("itemcount={}", chunk.len());
+        for (i, id) in chunk.iter().enumerate() {
+            body.push_str(&format!("&publishedfileids[{i}]={id}"));
+        }
+        let response = client
+            .post(DETAILS_URL)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body)
+            .send()
+            .map_err(steam_network_error)?;
+        if !response.status().is_success() {
+            return Err(steam_http_error(response.status()));
+        }
+        let text = response.text().map_err(unexpected_reply)?;
+        all.extend(parse_items_details(&text).map_err(unexpected_reply)?);
+    }
+    Ok(all)
+}
+
+/// Turn one Steam details record into a usable item. `None` if the item is hidden, banned,
+/// removed, or not a Workshop item for a Steam game.
+fn item_from_detail(detail: &PublishedFileDetail) -> Option<WorkshopItem> {
+    if detail.result != Some(1) || detail.banned.unwrap_or(0) != 0 {
+        return None;
+    }
+    let id = detail.publishedfileid.filter(|id| *id != 0)?;
+    let app_id = detail
+        .consumer_app_id
+        .filter(|id| *id != 0)
+        .or_else(|| detail.creator_app_id.filter(|id| *id != 0))?;
+    let raw_title = detail.title.clone().unwrap_or_default();
+    Some(WorkshopItem {
+        id,
+        app_id,
+        title: display_title(&raw_title, id),
+        file_size: detail.file_size.filter(|size| *size > 0),
+        updated_at: detail.time_updated.filter(|time| *time > 0),
+    })
+}
+
+fn collection_title(client: &reqwest::blocking::Client, collection_id: u64) -> String {
+    if let Ok(details) = fetch_items_details(client, &[collection_id]) {
+        if let Some(detail) = details
+            .iter()
+            .find(|detail| detail.publishedfileid == Some(collection_id) && detail.result == Some(1))
+        {
+            let raw = detail.title.clone().unwrap_or_default();
+            let title = display_title(&raw, collection_id);
+            if !title.trim().is_empty() && title != format!("Workshop item {collection_id}") {
+                return title;
+            }
+        }
+    }
+    format!("Workshop collection {collection_id}")
+}
+
+/// Add the item IDs of a collection to `out`, in order, and follow nested collections.
+fn expand_collection_ids(
+    client: &reqwest::blocking::Client,
+    children: &[CollectionChild],
+    depth: usize,
+    out: &mut Vec<u64>,
+) -> Result<(), LookupError> {
+    for child in children {
+        let Some(id) = child.publishedfileid.filter(|id| *id != 0) else {
+            continue;
+        };
+        if child.filetype == Some(2) && depth < MAX_COLLECTION_DEPTH {
+            if let Some(nested) = fetch_collection_children(client, id)? {
+                expand_collection_ids(client, &nested, depth + 1, out)?;
+                continue;
+            }
+        }
+        out.push(id);
+    }
+    Ok(())
+}
+
+/// Resolve pasted text (item links, item IDs, collection links, or a mix) into the items to
+/// download. Collections are expanded, nested collections are followed, and duplicates are
+/// dropped. Items inside a collection that cannot be downloaded are skipped; a link to one item
+/// that cannot be downloaded gives an error.
+pub fn resolve_inputs(
+    client: &reqwest::blocking::Client,
+    raw: &str,
+) -> Result<ResolvedPlan, LookupError> {
+    let inputs = parse_input_list(raw)?;
+    let mut plan = ResolvedPlan {
+        items: Vec::new(),
+        collections: Vec::new(),
+        skipped: 0,
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+    for parsed in inputs {
+        if let Some(children) = fetch_collection_children(client, parsed.item_id)? {
+            let title = collection_title(client, parsed.item_id);
+            let mut child_ids = Vec::new();
+            expand_collection_ids(client, &children, 0, &mut child_ids)?;
+            let mut fresh = Vec::new();
+            for id in child_ids {
+                if seen.insert(id) {
+                    fresh.push(id);
+                }
+            }
+            let mut added = 0usize;
+            for chunk in fresh.chunks(DETAILS_BATCH) {
+                let details = fetch_items_details(client, chunk)?;
+                let mut by_id: HashMap<u64, &PublishedFileDetail> = HashMap::new();
+                for detail in &details {
+                    if let Some(id) = detail.publishedfileid {
+                        by_id.insert(id, detail);
+                    }
+                }
+                for id in chunk {
+                    let Some(item) = by_id.get(id).and_then(|detail| item_from_detail(detail))
+                    else {
+                        plan.skipped += 1;
+                        continue;
+                    };
+                    if plan.items.len() >= MAX_PLAN_ITEMS {
+                        plan.skipped += 1;
+                        continue;
+                    }
+                    plan.items.push(item);
+                    added += 1;
+                }
+            }
+            plan.collections.push(CollectionInfo {
+                id: parsed.item_id,
+                title,
+                item_count: added,
+            });
+        } else {
+            if !seen.insert(parsed.item_id) {
+                continue;
+            }
+            let item = lookup_item(client, parsed.item_id)?;
+            if plan.items.len() >= MAX_PLAN_ITEMS {
+                plan.skipped += 1;
+                continue;
+            }
+            plan.items.push(item);
+        }
+    }
+    if plan.items.is_empty() {
+        let message = match plan.collections.first() {
+            Some(collection) => format!(
+                "The collection “{}” has no items that can be downloaded.",
+                collection.title
+            ),
+            None => "No Workshop items were found in the input.".to_string(),
+        };
+        return Err(LookupError::new(LookupErrorKind::NotFound, message).with_hint(
+            "Collections must be public and hold at least one item that is not hidden or removed.",
+        ));
+    }
+    Ok(plan)
+}
+
+/// Parse the reply of the Steam store's app details call for an app name.
+pub fn parse_game_name(json: &str, app_id: u32) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let entry = value.get(app_id.to_string())?;
+    if entry.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let name = entry.get("data")?.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Look up a game's display name from the Steam store. `None` if Steam has no name for it.
+pub fn fetch_game_name(client: &reqwest::blocking::Client, app_id: u32) -> Option<String> {
+    let url = format!(
+        "https://store.steampowered.com/api/appdetails?appids={app_id}&filters=basic&l=en"
+    );
+    let response = client.get(&url).send().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    parse_game_name(&response.text().ok()?, app_id)
+}
+
+/// Format a Unix time as a short date in UTC, such as `3 Feb 2025`.
+pub fn format_date(unix: u64) -> String {
+    let days = (unix / 86_400) as i64;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
 }
 
 #[cfg(test)]
@@ -615,5 +1001,82 @@ mod tests {
         assert_eq!(from_number.file_size, Some(4321));
         let missing: PublishedFileDetail = serde_json::from_str(r#"{}"#).unwrap();
         assert_eq!(missing.file_size, None);
+    }
+
+    #[test]
+    fn parses_lists_of_links_and_ids() {
+        let list = parse_input_list(
+            "454118349, https://steamcommunity.com/sharedfiles/filedetails/?id=1753134636\n454118349; 123\n",
+        )
+        .unwrap();
+        let ids: Vec<u64> = list.iter().map(|p| p.item_id).collect();
+        assert_eq!(ids, vec![454118349, 1753134636, 123]);
+    }
+
+    #[test]
+    fn rejects_bad_tokens_in_a_list() {
+        let err = parse_input_list("454118349\nnot-a-link").unwrap_err();
+        assert_eq!(err.kind, LookupErrorKind::InvalidInput);
+        assert!(err.message.contains("not-a-link"), "{}", err.message);
+        assert!(err.hint.is_some());
+    }
+
+    #[test]
+    fn limits_input_count() {
+        let many: Vec<String> = (1..=(MAX_INPUTS as u64 + 1)).map(|n| n.to_string()).collect();
+        let err = parse_input_list(&many.join("\n")).unwrap_err();
+        assert!(err.message.contains("Too many links"), "{}", err.message);
+    }
+
+    #[test]
+    fn separates_collection_children_from_other_ids() {
+        let collection = r#"{"response":{"result":1,"resultcount":1,"collectiondetails":[{"publishedfileid":"128428201","result":1,"children":[{"publishedfileid":"128424524","sortorder":1,"filetype":0},{"publishedfileid":"128425775","sortorder":2,"filetype":2}]}]}}"#;
+        let children = parse_collection_children(collection).unwrap().unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].publishedfileid, Some(128424524));
+        assert_eq!(children[0].filetype, Some(0));
+        assert_eq!(children[1].filetype, Some(2));
+
+        let not_collection = r#"{"response":{"result":1,"resultcount":0,"collectiondetails":[{"publishedfileid":"3268865488","result":9}]}}"#;
+        assert!(parse_collection_children(not_collection).unwrap().is_none());
+    }
+
+    #[test]
+    fn builds_items_from_batch_details() {
+        let text = r#"{"response":{"result":1,"resultcount":3,"publishedfiledetails":[
+            {"publishedfileid":"11","result":1,"creator_app_id":550,"consumer_app_id":550,"title":"Alpha  Map","file_size":"1234","banned":0,"time_updated":"1706918400"},
+            {"publishedfileid":"12","result":9},
+            {"publishedfileid":"13","result":1,"consumer_app_id":440,"title":"Hidden","banned":1}
+        ]}}"#;
+        let details = parse_items_details(text).unwrap();
+        assert_eq!(details.len(), 3);
+        let first = item_from_detail(&details[0]).unwrap();
+        assert_eq!(first.id, 11);
+        assert_eq!(first.app_id, 550);
+        assert_eq!(first.title, "Alpha Map");
+        assert_eq!(first.file_size, Some(1234));
+        assert_eq!(first.updated_at, Some(1_706_918_400));
+        assert!(item_from_detail(&details[1]).is_none(), "removed items are skipped");
+        assert!(item_from_detail(&details[2]).is_none(), "banned items are skipped");
+    }
+
+    #[test]
+    fn reads_game_name_from_store_reply() {
+        let json = r#"{"255710":{"success":true,"data":{"type":"game","name":"Cities: Skylines","steam_appid":255710}}}"#;
+        assert_eq!(parse_game_name(json, 255710).as_deref(), Some("Cities: Skylines"));
+        assert_eq!(parse_game_name(json, 440), None);
+        assert_eq!(
+            parse_game_name(r#"{"999":{"success":false}}"#, 999),
+            None
+        );
+        assert_eq!(parse_game_name("not json", 1), None);
+    }
+
+    #[test]
+    fn formats_dates() {
+        assert_eq!(format_date(0), "1 Jan 1970");
+        assert_eq!(format_date(1_706_918_400), "3 Feb 2024");
+        assert_eq!(format_date(1_735_689_600), "1 Jan 2025");
+        assert_eq!(format_date(1_563_683_966), "21 Jul 2019");
     }
 }

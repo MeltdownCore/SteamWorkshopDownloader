@@ -1,12 +1,13 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Label, Layout, Margin, RichText,
@@ -15,12 +16,17 @@ use eframe::egui::{
 use steam_workshop_downloader::downloader::{
     self, DownloadError, DownloadEvent, DownloadOptions, DownloadOutcome, ErrorKind,
 };
+use steam_workshop_downloader::history::{self, HistoryEntry};
 use steam_workshop_downloader::settings::{
     default_save_dir, load_settings, path_looks_usable, resolve_user_path, save_settings,
     steamcmd_dir, Settings,
 };
+use steam_workshop_downloader::steam;
 use steam_workshop_downloader::update::{self, ReleaseInfo, TargetOs, UpdateError, UpdateResult};
-use steam_workshop_downloader::workshop::{file_count, format_bytes, parse_input, WorkshopItem};
+use steam_workshop_downloader::workshop::{
+    self, file_count, format_bytes, format_date, parse_input_list, LookupError, ResolvedPlan,
+    WorkshopItem,
+};
 
 // Palette
 const BG: Color32 = Color32::from_rgb(10, 17, 28);
@@ -61,9 +67,76 @@ const ACCOUNT_HELP: &str = "For games that block anonymous Workshop downloads. S
 #[cfg(not(windows))]
 const ACCOUNT_HELP: &str = "For games that block anonymous Workshop downloads. SteamCMD opens in a terminal window for your password and Steam Guard code; this app never sees or saves them.";
 
+const STEAM_INSTALL_HELP: &str = "After saving, the app also copies each item into your Steam library's Workshop folder. The saved copy stays in your folder.";
+
 enum UiEvent {
     Download(DownloadEvent),
-    Done(Result<DownloadOutcome, DownloadError>),
+    QueueStarted {
+        rows: Vec<String>,
+    },
+    ItemStarted {
+        index: usize,
+        item: WorkshopItem,
+    },
+    ItemDone(ItemOutcome),
+    UpToDate(WorkshopItem),
+    Done(BatchResult),
+    Failed(DownloadError),
+}
+
+/// Result of one item in a download job.
+#[derive(Clone)]
+struct ItemOutcome {
+    item: WorkshopItem,
+    result: Result<DownloadOutcome, DownloadError>,
+    steam: Option<Result<PathBuf, String>>,
+}
+
+#[derive(Clone)]
+struct BatchResult {
+    outcomes: Vec<ItemOutcome>,
+    planned: usize,
+    cancelled: bool,
+}
+
+#[derive(Clone)]
+struct QueueRow {
+    title: String,
+    state: QueueState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+/// What the input text will download, shown before the download starts.
+#[derive(Clone)]
+enum PreviewState {
+    Empty,
+    Pending,
+    Ready {
+        plan: ResolvedPlan,
+        game_names: HashMap<u32, Option<String>>,
+    },
+    Error(LookupError),
+}
+
+struct PreviewMessage {
+    generation: u64,
+    result: Result<(ResolvedPlan, HashMap<u32, Option<String>>), LookupError>,
+}
+
+enum Job {
+    Download {
+        input: String,
+    },
+    HistoryUpdate {
+        entry: HistoryEntry,
+    },
 }
 
 enum UpdateEvent {
@@ -112,7 +185,11 @@ struct StageView {
 enum Status {
     Idle,
     Working,
-    Success(DownloadOutcome),
+    Success {
+        outcome: DownloadOutcome,
+        steam: Option<Result<PathBuf, String>>,
+    },
+    Batch(BatchResult),
     Error(DownloadError),
     Cancelled,
     Notice(String),
@@ -123,11 +200,14 @@ struct WorkshopApp {
     save_dir: String,
     use_account: bool,
     account_name: String,
+    install_to_steam: bool,
+    auto_check_updates: bool,
     input_touched: bool,
     save_dir_touched: bool,
     account_touched: bool,
     first_frame: bool,
     focus_account_next: bool,
+    startup_check_pending: bool,
     running: bool,
     cancelling: bool,
     cancel: Arc<AtomicBool>,
@@ -137,6 +217,17 @@ struct WorkshopApp {
     logs: Vec<String>,
     show_log: bool,
     current_item: Option<WorkshopItem>,
+    queue: Vec<QueueRow>,
+    current_index: usize,
+    preview: PreviewState,
+    preview_rx: Option<Receiver<PreviewMessage>>,
+    preview_generation: u64,
+    preview_input: String,
+    preview_due: Option<Instant>,
+    preview_pending_count: usize,
+    game_names: HashMap<u32, Option<String>>,
+    history: Vec<HistoryEntry>,
+    show_all_history: bool,
     update_status: UpdateStatus,
     update_rx: Option<Receiver<UpdateEvent>>,
     show_update_dialog: bool,
@@ -153,17 +244,22 @@ impl WorkshopApp {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| default_save_dir().display().to_string());
         let account_name = settings.account_name;
+        let install_to_steam = settings.install_to_steam;
+        let auto_check_updates = settings.auto_check_updates;
 
         Self {
             input: String::new(),
             save_dir,
             use_account: false,
             account_name,
+            install_to_steam,
+            auto_check_updates,
             input_touched: false,
             save_dir_touched: false,
             account_touched: false,
             first_frame: true,
             focus_account_next: false,
+            startup_check_pending: auto_check_updates,
             running: false,
             cancelling: false,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -173,6 +269,17 @@ impl WorkshopApp {
             logs: Vec::new(),
             show_log: false,
             current_item: None,
+            queue: Vec::new(),
+            current_index: 0,
+            preview: PreviewState::Empty,
+            preview_rx: None,
+            preview_generation: 0,
+            preview_input: String::new(),
+            preview_due: None,
+            preview_pending_count: 0,
+            game_names: HashMap::new(),
+            history: history::load_history(),
+            show_all_history: false,
             update_status: UpdateStatus::Idle,
             update_rx: None,
             show_update_dialog: false,
@@ -200,8 +307,8 @@ impl WorkshopApp {
             match event {
                 UiEvent::Download(DownloadEvent::Checking) => {
                     self.stage = Some(StageView {
-                        title: "Checking item".into(),
-                        detail: "Looking up the Workshop item on Steam…".into(),
+                        title: "Checking on Steam".into(),
+                        detail: "Looking up the Workshop items on Steam…".into(),
                         progress: None,
                     });
                 }
@@ -227,35 +334,68 @@ impl WorkshopApp {
                         }
                     }
                 }
-                UiEvent::Done(result) => {
+                UiEvent::QueueStarted { rows } => {
+                    self.queue = rows
+                        .into_iter()
+                        .map(|title| QueueRow {
+                            title,
+                            state: QueueState::Pending,
+                        })
+                        .collect();
+                    self.current_index = 0;
+                }
+                UiEvent::ItemStarted { index, item } => {
+                    self.current_index = index + 1;
+                    self.current_item = Some(item);
+                    if let Some(row) = self.queue.get_mut(index) {
+                        row.state = QueueState::Running;
+                    }
+                }
+                UiEvent::ItemDone(item_outcome) => {
+                    if let Some(row) = self.queue.get_mut(self.current_index.saturating_sub(1)) {
+                        row.state = if item_outcome.result.is_ok() {
+                            QueueState::Done
+                        } else {
+                            QueueState::Failed
+                        };
+                    }
+                    if let Ok(outcome) = &item_outcome.result {
+                        let entry = history::entry_from_outcome(outcome, history::now_unix());
+                        history::record_history(&mut self.history, entry);
+                        history::save_history(&self.history);
+                    }
+                }
+                UiEvent::UpToDate(item) => {
                     got_done = true;
-                    self.running = false;
-                    self.cancelling = false;
-                    self.rx = None;
-                    self.stage = None;
-                    match result {
-                        Ok(outcome) => {
-                            self.status = Status::Success(outcome);
-                            self.show_log = false;
-                        }
-                        Err(err) if err.is_cancelled() => {
-                            self.status = Status::Cancelled;
-                            self.show_log = false;
-                        }
-                        Err(err) => {
-                            self.show_log = !self.logs.is_empty();
-                            self.status = Status::Error(err);
-                        }
+                    self.finish_job();
+                    self.logs.clear();
+                    self.show_log = false;
+                    self.status = Status::Notice(format!(
+                        "You already have the newest version of “{}”.",
+                        item.title
+                    ));
+                }
+                UiEvent::Done(batch) => {
+                    got_done = true;
+                    self.finish_job();
+                    self.apply_batch(batch);
+                }
+                UiEvent::Failed(err) => {
+                    got_done = true;
+                    self.finish_job();
+                    if err.is_cancelled() {
+                        self.show_log = false;
+                        self.status = Status::Cancelled;
+                    } else {
+                        self.show_log = !self.logs.is_empty();
+                        self.status = Status::Error(err);
                     }
                 }
             }
         }
 
         if disconnected && !got_done && self.rx.is_some() && self.running {
-            self.rx = None;
-            self.running = false;
-            self.cancelling = false;
-            self.stage = None;
+            self.finish_job();
             self.status = Status::Error(DownloadError {
                 kind: ErrorKind::Other,
                 message: "The downloader stopped unexpectedly.".into(),
@@ -264,6 +404,177 @@ impl WorkshopApp {
                 detail: None,
             });
         }
+    }
+
+    fn finish_job(&mut self) {
+        self.running = false;
+        self.cancelling = false;
+        self.rx = None;
+        self.stage = None;
+        self.queue.clear();
+        self.current_item = None;
+        self.current_index = 0;
+    }
+
+    fn apply_batch(&mut self, batch: BatchResult) {
+        let any_ok = batch.outcomes.iter().any(|outcome| outcome.result.is_ok());
+        if !any_ok {
+            if batch.cancelled {
+                self.show_log = false;
+                self.status = Status::Cancelled;
+                return;
+            }
+            let err = batch
+                .outcomes
+                .into_iter()
+                .next()
+                .and_then(|outcome| outcome.result.err())
+                .unwrap_or_else(|| DownloadError {
+                    kind: ErrorKind::Other,
+                    message: "The downloader stopped without a result.".into(),
+                    hint: Some("Try again. If it happens again, restart the app.".into()),
+                    needs_account: false,
+                    detail: None,
+                });
+            self.show_log = !self.logs.is_empty();
+            self.status = Status::Error(err);
+            return;
+        }
+        if batch.outcomes.len() == 1 && !batch.cancelled {
+            let outcome = batch.outcomes.into_iter().next().unwrap();
+            match outcome.result {
+                Ok(done) => {
+                    self.show_log = false;
+                    self.status = Status::Success {
+                        outcome: done,
+                        steam: outcome.steam,
+                    };
+                }
+                Err(err) => {
+                    self.show_log = !self.logs.is_empty();
+                    self.status = Status::Error(err);
+                }
+            }
+            return;
+        }
+        let has_problem = batch.cancelled || batch.outcomes.iter().any(|o| o.result.is_err());
+        self.show_log = has_problem && !self.logs.is_empty();
+        self.status = Status::Batch(batch);
+    }
+
+    fn poll_preview(&mut self) {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.preview_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            if message.generation != self.preview_generation {
+                continue;
+            }
+            self.preview_rx = None;
+            match message.result {
+                Ok((plan, names)) => {
+                    for (app_id, name) in names {
+                        self.game_names.insert(app_id, name);
+                    }
+                    self.preview = PreviewState::Ready {
+                        plan,
+                        game_names: self.game_names.clone(),
+                    };
+                }
+                Err(err) => self.preview = PreviewState::Error(err),
+            }
+        }
+        if disconnected && self.preview_rx.is_some() {
+            self.preview_rx = None;
+            if matches!(self.preview, PreviewState::Pending) {
+                self.preview = PreviewState::Empty;
+            }
+        }
+    }
+
+    /// Watch the input text. After a short pause, look the input up on Steam so the item
+    /// details show before the download starts.
+    fn tick_preview(&mut self, ctx: &egui::Context) {
+        if self.running {
+            return;
+        }
+        let text = self.input.trim().to_string();
+        if text != self.preview_input {
+            self.preview_input = text.clone();
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+            self.preview_rx = None;
+            self.preview_due = None;
+            self.preview_pending_count = 0;
+            if text.is_empty() {
+                self.preview = PreviewState::Empty;
+            } else {
+                match parse_input_list(&text) {
+                    Ok(list) => {
+                        self.preview_pending_count = list.len();
+                        self.preview = PreviewState::Pending;
+                        self.preview_due =
+                            Some(Instant::now() + Duration::from_millis(450));
+                    }
+                    Err(err) => self.preview = PreviewState::Error(err),
+                }
+            }
+        }
+        if matches!(self.preview, PreviewState::Pending) {
+            if self.preview_rx.is_none() {
+                let due = self.preview_due.unwrap_or_else(Instant::now);
+                if Instant::now() >= due {
+                    self.start_preview_lookup(ctx);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn start_preview_lookup(&mut self, ctx: &egui::Context) {
+        let input = self.preview_input.clone();
+        let generation = self.preview_generation;
+        let known: Vec<(u32, Option<String>)> = self
+            .game_names
+            .iter()
+            .map(|(app_id, name)| (*app_id, name.clone()))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        self.preview_rx = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<(ResolvedPlan, HashMap<u32, Option<String>>), LookupError> {
+                let client = workshop::build_http_client()?;
+                let plan = workshop::resolve_inputs(&client, &input)?;
+                let mut names: HashMap<u32, Option<String>> = HashMap::new();
+                for (app_id, name) in &known {
+                    if plan.items.iter().any(|item| item.app_id == *app_id) {
+                        names.insert(*app_id, name.clone());
+                    }
+                }
+                let mut checked: Vec<u32> = Vec::new();
+                for item in &plan.items {
+                    if names.contains_key(&item.app_id) || checked.contains(&item.app_id) {
+                        continue;
+                    }
+                    checked.push(item.app_id);
+                    names.insert(item.app_id, workshop::fetch_game_name(&client, item.app_id));
+                }
+                Ok((plan, names))
+            })();
+            let _ = tx.send(PreviewMessage { generation, result });
+            ctx.request_repaint();
+        });
     }
 
     fn update_busy(&self) -> bool {
@@ -445,7 +756,7 @@ impl WorkshopApp {
         self.account_touched = true;
 
         let input = self.input.trim().to_string();
-        let input_valid = parse_input(&input).is_ok();
+        let input_valid = parse_input_list(&input).is_ok();
         let save_raw = self.save_dir.trim().trim_matches('"');
         let save_valid = !save_raw.is_empty() && path_looks_usable(&resolve_user_path(save_raw));
         let account_name = self.account_name.trim().to_string();
@@ -466,27 +777,60 @@ impl WorkshopApp {
             return;
         }
 
-        let save_path = resolve_user_path(save_raw);
-        let account = if self.use_account {
-            Some(account_name.clone())
-        } else {
-            None
-        };
+        self.persist_settings();
+        let options = self.download_options();
+        self.begin_job(ctx, Job::Download { input }, options);
+    }
 
-        save_settings(&Settings {
-            save_dir: Some(save_path.to_string_lossy().into_owned()),
-            account_name: account_name.clone(),
-        });
+    /// Check one history entry on Steam and, if a newer version exists, download it into the
+    /// same folder (replacing the old files).
+    fn start_history_update(&mut self, ctx: &egui::Context, entry: HistoryEntry) {
+        if self.running || self.update_busy() {
+            return;
+        }
+        self.account_touched = true;
+        let account_name = self.account_name.trim().to_string();
+        if self.use_account && account_name.is_empty() {
+            ctx.memory_mut(|memory| memory.request_focus(id_account()));
+            self.status = Status::Notice(
+                "Steam account mode is on. Enter your Steam username above, then select Update again."
+                    .into(),
+            );
+            return;
+        }
+        self.persist_settings();
+        let mut options = self.download_options();
+        options.replace_dir = Some(entry.output_dir.clone());
+        self.begin_job(ctx, Job::HistoryUpdate { entry }, options);
+    }
 
+    fn download_options(&self) -> DownloadOptions {
+        let save_path = resolve_user_path(self.save_dir.trim().trim_matches('"'));
+        let account_name = self.account_name.trim().to_string();
+        DownloadOptions {
+            save_root: save_path,
+            steamcmd_dir: steamcmd_dir(),
+            account: if self.use_account {
+                Some(account_name)
+            } else {
+                None
+            },
+            replace_dir: None,
+        }
+    }
+
+    fn begin_job(&mut self, ctx: &egui::Context, job: Job, options: DownloadOptions) {
         self.logs.clear();
         self.show_log = false;
         self.current_item = None;
+        self.queue.clear();
+        self.current_index = 0;
         self.cancelling = false;
         self.running = true;
         self.status = Status::Working;
         self.stage = Some(StageView {
-            title: "Checking item".into(),
-            detail: "Looking up the Workshop item on Steam…".into(),
+            title: "Checking on Steam".into(),
+            detail: "Looking up the Workshop items on Steam…".into(),
             progress: None,
         });
 
@@ -494,38 +838,10 @@ impl WorkshopApp {
         self.cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-
-        let options = DownloadOptions {
-            save_root: save_path,
-            steamcmd_dir: steamcmd_dir(),
-            account,
-        };
+        let install_to_steam = self.install_to_steam;
         let ctx_clone = ctx.clone();
-        let worker_cancel = cancel;
-
         thread::spawn(move || {
-            let emit_tx: Sender<UiEvent> = tx.clone();
-            let emit_ctx = ctx_clone.clone();
-            let mut emit = move |event: DownloadEvent| {
-                let _ = emit_tx.send(UiEvent::Download(event));
-                emit_ctx.request_repaint();
-            };
-
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                downloader::run_download(&input, &options, &worker_cancel, &mut emit)
-            }));
-            let result = match result {
-                Ok(result) => result,
-                Err(_) => Err(DownloadError {
-                    kind: ErrorKind::Other,
-                    message: "Something unexpected went wrong in the downloader.".into(),
-                    hint: Some("Try again. If it happens again, restart the app.".into()),
-                    needs_account: false,
-                    detail: None,
-                }),
-            };
-            let _ = tx.send(UiEvent::Done(result));
-            ctx_clone.request_repaint();
+            run_job(job, options, install_to_steam, cancel, tx, ctx_clone);
         });
     }
 
@@ -556,6 +872,8 @@ impl WorkshopApp {
         save_settings(&Settings {
             save_dir,
             account_name: self.account_name.trim().to_string(),
+            install_to_steam: self.install_to_steam,
+            auto_check_updates: self.auto_check_updates,
         });
     }
 
@@ -587,66 +905,34 @@ impl WorkshopApp {
             ui.add_enabled_ui(!self.running, |ui| {
                 let focused = ui.ctx().memory(|memory| memory.has_focus(id_input()));
                 let response = input_frame(ui, focused, |ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.input)
-                            .id(id_input())
-                            .frame(false)
-                            .margin(Margin::same(0))
-                            .font(FontId::proportional(15.0))
-                            .desired_width(f32::INFINITY)
-                            .hint_text(
-                                RichText::new(
-                                    "https://steamcommunity.com/sharedfiles/filedetails/?id=…",
-                                )
-                                .color(HINT),
-                            ),
-                    )
+                    egui::ScrollArea::vertical()
+                        .id_salt("workshop_input_scroll")
+                        .max_height(96.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                TextEdit::multiline(&mut self.input)
+                                    .id(id_input())
+                                    .frame(false)
+                                    .margin(Margin::same(0))
+                                    .font(FontId::proportional(15.0))
+                                    .desired_rows(1)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(
+                                        RichText::new(
+                                            "https://steamcommunity.com/sharedfiles/filedetails/?id=…",
+                                        )
+                                        .color(HINT),
+                                    ),
+                            )
+                        })
                 });
-                if response.lost_focus() && !self.input.trim().is_empty() {
+                if response.inner.lost_focus() && !self.input.trim().is_empty() {
                     self.input_touched = true;
                 }
             });
 
-            ui.add_space(5.0);
-            if self.input.trim().is_empty() {
-                if self.input_touched {
-                    helper(ui, ERROR, "Paste a Steam Workshop link or item ID.");
-                } else {
-                    helper(
-                        ui,
-                        MUTED,
-                        "Example: https://steamcommunity.com/sharedfiles/filedetails/?id=454118349 — or just the number.",
-                    );
-                }
-            } else {
-                match parse_input(&self.input) {
-                    Ok(parsed) => {
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(rect.center(), 3.0, SUCCESS);
-                            ui.add(
-                                Label::new(
-                                    RichText::new(format!(
-                                        "Workshop item {} is ready to look up.",
-                                        parsed.item_id
-                                    ))
-                                    .size(12.0)
-                                    .color(TEXT_SOFT),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    }
-                    Err(err) if self.input_touched => {
-                        helper(ui, ERROR, &err.message);
-                    }
-                    Err(_) => {
-                        helper(ui, MUTED, "Paste the full item link or its numeric ID.");
-                    }
-                }
-            }
+            self.draw_input_feedback(ui);
         });
 
         ui.add_space(12.0);
@@ -699,6 +985,25 @@ impl WorkshopApp {
                 helper(ui, MUTED, SAVE_DIR_HELP);
             }
 
+            ui.add_space(10.0);
+            let mut install = self.install_to_steam;
+            ui.add_enabled_ui(!self.running, |ui| {
+                if styled_checkbox(
+                    ui,
+                    &mut install,
+                    RichText::new("Also install into Steam")
+                        .font(bold(13.5))
+                        .color(TEXT),
+                )
+                .changed()
+                {
+                    self.install_to_steam = install;
+                    self.persist_settings();
+                }
+            });
+            ui.add_space(2.0);
+            helper(ui, MUTED, STEAM_INSTALL_HELP);
+
             if browse_clicked {
                 self.browse_folder();
             }
@@ -710,38 +1015,17 @@ impl WorkshopApp {
         card(ui, |ui| {
             ui.add_enabled_ui(!self.running, |ui| {
                 ui.horizontal(|ui| {
-                    ui.scope(|ui| {
-                        let widgets = &mut ui.style_mut().visuals.widgets;
-                        widgets.inactive.bg_fill = INPUT_BG;
-                        widgets.inactive.weak_bg_fill = INPUT_BG;
-                        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-                        widgets.inactive.fg_stroke = Stroke::new(1.5_f32, TEXT_SOFT);
-                        widgets.hovered.bg_fill = INPUT_BG;
-                        widgets.hovered.weak_bg_fill = INPUT_BG;
-                        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-                        widgets.hovered.fg_stroke = Stroke::new(1.5_f32, ACCENT_LIGHT);
-                        widgets.active.bg_fill = ACCENT;
-                        widgets.active.weak_bg_fill = ACCENT;
-                        widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_LIGHT);
-                        widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-                        for state in [
-                            &mut widgets.inactive,
-                            &mut widgets.hovered,
-                            &mut widgets.active,
-                        ] {
-                            state.corner_radius = CornerRadius::same(4);
+                    let response = styled_checkbox(
+                        ui,
+                        &mut self.use_account,
+                        RichText::new("Use a Steam account").font(bold(14.5)).color(TEXT),
+                    );
+                    if response.changed() {
+                        self.account_touched = false;
+                        if self.use_account {
+                            self.focus_account_next = true;
                         }
-                        let response = ui.checkbox(
-                            &mut self.use_account,
-                            RichText::new("Use a Steam account").font(bold(14.5)).color(TEXT),
-                        );
-                        if response.changed() {
-                            self.account_touched = false;
-                            if self.use_account {
-                                self.focus_account_next = true;
-                            }
-                        }
-                    });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("Optional").size(11.5).color(MUTED));
                     });
@@ -800,16 +1084,22 @@ impl WorkshopApp {
             } else {
                 ui.available_width()
             };
+            let planned = match &self.preview {
+                PreviewState::Ready { plan, .. } => plan.items.len(),
+                _ => 0,
+            };
             let primary_label = if self.running {
-                "Downloading…"
+                "Downloading…".to_string()
+            } else if planned > 1 {
+                format!("Download {planned} items")
             } else {
-                "Download item"
+                "Download item".to_string()
             };
             if primary_button(
                 ui,
                 primary_w,
                 48.0,
-                primary_label,
+                &primary_label,
                 !self.running && !self.update_busy(),
             ) {
                 start_requested = true;
@@ -847,9 +1137,12 @@ impl WorkshopApp {
                 Some("Download cancelled. No item folder was added.".into()),
             ),
             Status::Working => self.draw_status_working(ui),
-            Status::Success(outcome) => self.draw_status_success(ui, outcome),
+            Status::Success { outcome, steam } => self.draw_status_success(ui, outcome, steam),
+            Status::Batch(batch) => self.draw_status_batch(ui, batch),
             Status::Error(err) => self.draw_status_error(ui, err),
         }
+
+        self.draw_history_card(ui);
 
         ui.add_space(12.0);
         self.draw_updates_card(ui);
@@ -950,32 +1243,39 @@ impl WorkshopApp {
             detail: "Please wait.".into(),
             progress: None,
         });
+        let total = self.queue.len();
+        let index = self.current_index;
+        let heading = if total > 1 && index > 0 {
+            format!("Item {index} of {total} · {}", stage.title)
+        } else {
+            stage.title.clone()
+        };
+        let overall = self.overall_progress(stage.progress);
+        let current_line = self.current_item.as_ref().map(|item| {
+            let game = self
+                .game_names
+                .get(&item.app_id)
+                .and_then(|name| name.clone())
+                .unwrap_or_else(|| format!("Game {}", item.app_id));
+            format!("{}  ·  {}  ·  Item {}", item.title, game, item.id)
+        });
+        let cancelling = self.cancelling;
         status_card(ui, CARD, BORDER, |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(20.0).color(ACCENT_LIGHT));
                 ui.add_space(2.0);
-                ui.label(RichText::new(&stage.title).font(bold(16.5)).color(TEXT));
+                ui.label(RichText::new(&heading).font(bold(16.5)).color(TEXT));
             });
-            if let Some(item) = &self.current_item {
+            if let Some(line) = &current_line {
                 ui.add_space(2.0);
-                ui.add(
-                    Label::new(
-                        RichText::new(format!(
-                            "{}  ·  Game {}  ·  Item {}",
-                            item.title, item.app_id, item.id
-                        ))
-                        .size(12.0)
-                        .color(MUTED),
-                    )
-                    .wrap(),
-                );
+                ui.add(Label::new(RichText::new(line).size(12.0).color(MUTED)).wrap());
             }
             ui.add_space(10.0);
-            progress_bar(ui, stage.progress);
+            progress_bar(ui, overall);
             ui.add_space(7.0);
             ui.add(
                 Label::new(
-                    RichText::new(if self.cancelling {
+                    RichText::new(if cancelling {
                         "Cancelling…".to_string()
                     } else {
                         stage.detail.clone()
@@ -985,11 +1285,17 @@ impl WorkshopApp {
                 )
                 .wrap(),
             );
+            self.draw_queue_list(ui);
             self.draw_logs(ui);
         });
     }
 
-    fn draw_status_success(&mut self, ui: &mut egui::Ui, outcome: DownloadOutcome) {
+    fn draw_status_success(
+        &mut self,
+        ui: &mut egui::Ui,
+        outcome: DownloadOutcome,
+        steam: Option<Result<PathBuf, String>>,
+    ) {
         status_card(ui, SUCCESS_BG, SUCCESS_BORDER, |ui| {
             ui.horizontal(|ui| {
                 success_icon(ui);
@@ -1064,8 +1370,484 @@ impl WorkshopApp {
                 MUTED,
                 "Next step: move or copy the files inside this folder into your game's mod folder. Each game has its own install steps.",
             );
+            if let Some(steam_result) = &steam {
+                ui.add_space(6.0);
+                match steam_result {
+                    Ok(path) => helper(
+                        ui,
+                        TEXT_SOFT,
+                        &format!("Also installed into Steam: {}", path.display()),
+                    ),
+                    Err(message) => helper(ui, ERROR, &format!("Not copied into Steam: {message}")),
+                }
+            }
             self.draw_logs(ui);
         });
+    }
+
+    fn draw_status_batch(&mut self, ui: &mut egui::Ui, batch: BatchResult) {
+        let saved = batch
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.result.is_ok())
+            .count();
+        let failed = batch
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(&outcome.result, Err(err) if !err.is_cancelled()))
+            .count();
+        let total_files: u64 = batch
+            .outcomes
+            .iter()
+            .filter_map(|outcome| outcome.result.as_ref().ok())
+            .map(|outcome| outcome.files)
+            .sum();
+        let total_bytes: u64 = batch
+            .outcomes
+            .iter()
+            .filter_map(|outcome| outcome.result.as_ref().ok())
+            .map(|outcome| outcome.bytes)
+            .sum();
+        let all_ok = !batch.cancelled && failed == 0 && saved == batch.planned;
+        let (fill, stroke) = if all_ok {
+            (SUCCESS_BG, SUCCESS_BORDER)
+        } else {
+            (CARD, BORDER)
+        };
+        let title = if all_ok {
+            format!("Saved {saved} items")
+        } else {
+            format!("Saved {saved} of {} items", batch.planned)
+        };
+        let mut summary = format!("{}, {}", file_count(total_files), format_bytes(total_bytes));
+        if batch.cancelled {
+            summary.push_str("  ·  Cancelled: items not reached were not downloaded.");
+        }
+        let mut open: Option<PathBuf> = None;
+        status_card(ui, fill, stroke, |ui| {
+            ui.horizontal(|ui| {
+                if all_ok {
+                    success_icon(ui);
+                    ui.add_space(2.0);
+                }
+                ui.label(RichText::new(&title).font(bold(16.5)).color(TEXT));
+            });
+            ui.add_space(3.0);
+            ui.add(Label::new(RichText::new(&summary).size(12.5).color(TEXT_SOFT)).wrap());
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for outcome in &batch.outcomes {
+                match &outcome.result {
+                    Ok(done) => {
+                        ui.horizontal(|ui| {
+                            let spacing = ui.spacing().item_spacing.x;
+                            let button_w = 108.0;
+                            let text_w = (ui.available_width() - button_w - spacing).max(160.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(text_w);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&outcome.item.title)
+                                                .size(13.0)
+                                                .color(TEXT),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!(
+                                                "{}  ·  {}, {}",
+                                                done.output_dir.display(),
+                                                file_count(done.files),
+                                                format_bytes(done.bytes)
+                                            ))
+                                            .size(11.5)
+                                            .color(MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                    match &outcome.steam {
+                                        Some(Ok(path)) => {
+                                            helper(
+                                                ui,
+                                                TEXT_SOFT,
+                                                &format!(
+                                                    "Also installed into Steam: {}",
+                                                    path.display()
+                                                ),
+                                            );
+                                        }
+                                        Some(Err(message)) => {
+                                            helper(
+                                                ui,
+                                                ERROR,
+                                                &format!("Not copied into Steam: {message}"),
+                                            );
+                                        }
+                                        None => {}
+                                    }
+                                },
+                            );
+                            if action_button(ui, button_w, 34.0, "Open folder", false, true) {
+                                open = Some(done.output_dir.clone());
+                            }
+                        });
+                    }
+                    Err(err) if err.is_cancelled() => {}
+                    Err(err) => {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&outcome.item.title)
+                                    .font(bold(13.0))
+                                    .color(ERROR),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            Label::new(RichText::new(&err.message).size(12.0).color(TEXT_SOFT))
+                                .wrap(),
+                        );
+                        if let Some(hint) = &err.hint {
+                            ui.add(
+                                Label::new(RichText::new(hint).size(11.5).color(MUTED)).wrap(),
+                            );
+                        }
+                    }
+                }
+            }
+            self.draw_logs(ui);
+        });
+        if let Some(path) = open {
+            open_folder(&path);
+        }
+    }
+
+    fn overall_progress(&self, current: Option<f32>) -> Option<f32> {
+        let total = self.queue.len();
+        if total <= 1 {
+            return current;
+        }
+        let finished = self
+            .queue
+            .iter()
+            .filter(|row| matches!(row.state, QueueState::Done | QueueState::Failed))
+            .count();
+        let part = current.unwrap_or(0.0).clamp(0.0, 1.0);
+        Some(((finished as f32 + part) / total as f32).clamp(0.0, 1.0))
+    }
+
+    /// Compact list of the items in the current download job.
+    fn draw_queue_list(&self, ui: &mut egui::Ui) {
+        let total = self.queue.len();
+        if total <= 1 {
+            return;
+        }
+        ui.add_space(9.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let running_pos = self
+            .queue
+            .iter()
+            .position(|row| row.state == QueueState::Running)
+            .unwrap_or(0);
+        let start = running_pos.saturating_sub(2);
+        let shown = 6usize.min(total - start);
+        for row in self.queue.iter().skip(start).take(shown) {
+            ui.horizontal(|ui| {
+                match row.state {
+                    QueueState::Pending => {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+                        ui.painter()
+                            .circle_stroke(rect.center(), 3.5, Stroke::new(1.3_f32, HINT));
+                    }
+                    QueueState::Running => {
+                        ui.add(egui::Spinner::new().size(12.0).color(ACCENT_LIGHT));
+                    }
+                    QueueState::Done => {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+                        let painter = ui.painter();
+                        let center = rect.center();
+                        let ink = Color32::from_rgb(10, 38, 26);
+                        painter.circle_filled(center, 6.0, SUCCESS);
+                        painter.line_segment(
+                            [center + Vec2::new(-3.0, 0.0), center + Vec2::new(-0.8, 2.2)],
+                            Stroke::new(1.4_f32, ink),
+                        );
+                        painter.line_segment(
+                            [center + Vec2::new(-0.8, 2.2), center + Vec2::new(3.2, -2.2)],
+                            Stroke::new(1.4_f32, ink),
+                        );
+                    }
+                    QueueState::Failed => {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+                        let painter = ui.painter();
+                        let center = rect.center();
+                        let ink = Color32::from_rgb(48, 14, 20);
+                        painter.circle_filled(center, 6.0, ERROR);
+                        painter.line_segment(
+                            [center + Vec2::new(-2.6, -2.6), center + Vec2::new(2.6, 2.6)],
+                            Stroke::new(1.4_f32, ink),
+                        );
+                        painter.line_segment(
+                            [center + Vec2::new(-2.6, 2.6), center + Vec2::new(2.6, -2.6)],
+                            Stroke::new(1.4_f32, ink),
+                        );
+                    }
+                }
+                let color = match row.state {
+                    QueueState::Running => TEXT,
+                    QueueState::Failed => ERROR,
+                    _ => TEXT_SOFT,
+                };
+                ui.add(Label::new(RichText::new(&row.title).size(12.0).color(color)).truncate());
+            });
+        }
+        if total > shown {
+            helper(ui, MUTED, &format!("… and {} more items", total - shown));
+        }
+    }
+
+    fn draw_input_feedback(&self, ui: &mut egui::Ui) {
+        let text = self.input.trim();
+        ui.add_space(5.0);
+        if text.is_empty() {
+            if self.input_touched {
+                helper(ui, ERROR, "Paste a Steam Workshop link or item ID.");
+            } else {
+                helper(
+                    ui,
+                    MUTED,
+                    "Example: https://steamcommunity.com/sharedfiles/filedetails/?id=454118349 — or just the number. Paste one link per line, or a collection link, to download several items.",
+                );
+            }
+            return;
+        }
+        match &self.preview {
+            PreviewState::Empty => {
+                helper(ui, MUTED, "Paste the full item link or its numeric ID.");
+            }
+            PreviewState::Pending => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(ACCENT_LIGHT));
+                    let text = if self.preview_pending_count > 1 {
+                        format!("Checking {} links on Steam…", self.preview_pending_count)
+                    } else {
+                        "Checking on Steam…".to_string()
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(TEXT_SOFT));
+                });
+            }
+            PreviewState::Error(err) => {
+                if self.input_touched || err.kind != workshop::LookupErrorKind::InvalidInput {
+                    helper(ui, ERROR, &err.message);
+                    if let Some(hint) = &err.hint {
+                        helper(ui, MUTED, hint);
+                    }
+                } else {
+                    helper(ui, MUTED, "Paste the full item link or its numeric ID.");
+                }
+            }
+            PreviewState::Ready { plan, game_names } => {
+                self.draw_plan_preview(ui, plan, game_names);
+            }
+        }
+    }
+
+    fn draw_plan_preview(
+        &self,
+        ui: &mut egui::Ui,
+        plan: &ResolvedPlan,
+        game_names: &HashMap<u32, Option<String>>,
+    ) {
+        egui::Frame::new()
+            .fill(CARD_SOFT)
+            .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if plan.items.len() == 1 {
+                    let item = &plan.items[0];
+                    let game = game_names
+                        .get(&item.app_id)
+                        .and_then(|name| name.clone())
+                        .unwrap_or_else(|| format!("Game {}", item.app_id));
+                    let mut meta = vec![game];
+                    if let Some(size) = item.file_size {
+                        meta.push(format_bytes(size));
+                    }
+                    if let Some(updated) = item.updated_at {
+                        meta.push(format!("Updated {}", format_date(updated)));
+                    }
+                    ui.add(
+                        Label::new(RichText::new(&item.title).font(bold(14.0)).color(TEXT))
+                            .wrap(),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(meta.join("  ·  ")).size(12.0).color(TEXT_SOFT),
+                        )
+                        .wrap(),
+                    );
+                    for collection in &plan.collections {
+                        helper(
+                            ui,
+                            MUTED,
+                            &format!("From the collection “{}”.", collection.title),
+                        );
+                    }
+                    if plan.skipped > 0 {
+                        helper(
+                            ui,
+                            MUTED,
+                            &format!(
+                                "{} other entries in the collection are hidden, removed, or past the {}-item limit.",
+                                plan.skipped,
+                                workshop::MAX_PLAN_ITEMS
+                            ),
+                        );
+                    }
+                } else {
+                    let sizes_known = plan.items.iter().all(|item| item.file_size.is_some());
+                    let total_bytes: u64 = plan.items.iter().filter_map(|item| item.file_size).sum();
+                    let headline = if sizes_known && total_bytes > 0 {
+                        format!(
+                            "{} items ready  ·  {}",
+                            plan.items.len(),
+                            format_bytes(total_bytes)
+                        )
+                    } else {
+                        format!("{} items ready", plan.items.len())
+                    };
+                    ui.add(
+                        Label::new(RichText::new(headline).font(bold(14.0)).color(TEXT)).wrap(),
+                    );
+                    for collection in &plan.collections {
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!(
+                                    "Collection “{}”: {} items",
+                                    collection.title, collection.item_count
+                                ))
+                                .size(12.0)
+                                .color(TEXT_SOFT),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    let names: Vec<&str> = plan
+                        .items
+                        .iter()
+                        .take(3)
+                        .map(|item| item.title.as_str())
+                        .collect();
+                    let mut list = names.join(", ");
+                    if plan.items.len() > 3 {
+                        list.push_str(&format!(", and {} more", plan.items.len() - 3));
+                    }
+                    ui.add(Label::new(RichText::new(list).size(12.0).color(MUTED)).wrap());
+                    if plan.skipped > 0 {
+                        helper(
+                            ui,
+                            MUTED,
+                            &format!(
+                                "{} entries are not included (hidden, removed, or past the {}-item limit).",
+                                plan.skipped,
+                                workshop::MAX_PLAN_ITEMS
+                            ),
+                        );
+                    }
+                }
+            });
+    }
+
+    fn draw_history_card(&mut self, ui: &mut egui::Ui) {
+        if self.history.is_empty() {
+            return;
+        }
+        ui.add_space(12.0);
+        let mut open: Option<PathBuf> = None;
+        let mut update: Option<HistoryEntry> = None;
+        let can_update = !self.running && !self.update_busy();
+        let total = self.history.len();
+        let show_all = self.show_all_history;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent downloads").font(bold(15.5)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{total} saved"))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            helper(
+                ui,
+                MUTED,
+                "Select Update to check Steam for a newer version of an item. A newer version replaces the files in the same folder.",
+            );
+            ui.add_space(8.0);
+            let shown = if show_all { total } else { total.min(4) };
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for entry in self.history.iter().take(shown) {
+                ui.horizontal(|ui| {
+                    let spacing = ui.spacing().item_spacing.x;
+                    let open_w = 112.0;
+                    let update_w = 86.0;
+                    let text_w = (ui.available_width() - open_w - update_w - spacing * 2.0).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.add(
+                                Label::new(RichText::new(&entry.title).size(13.0).color(TEXT))
+                                    .truncate(),
+                            );
+                            let meta = format!(
+                                "Saved {}  ·  {}, {}",
+                                format_date(entry.downloaded_at),
+                                file_count(entry.files),
+                                format_bytes(entry.bytes)
+                            );
+                            ui.add(
+                                Label::new(RichText::new(meta).size(11.5).color(MUTED)).truncate(),
+                            );
+                        },
+                    );
+                    if action_button(ui, update_w, 34.0, "Update", false, can_update) {
+                        update = Some(entry.clone());
+                    }
+                    if action_button(ui, open_w, 34.0, "Open folder", false, true) {
+                        open = Some(entry.output_dir.clone());
+                    }
+                });
+            }
+            if total > 4 {
+                ui.add_space(2.0);
+                let label = if show_all {
+                    "Show fewer".to_string()
+                } else {
+                    format!("Show all {total} downloads")
+                };
+                if ui.link(RichText::new(label).size(12.0).color(MUTED)).clicked() {
+                    self.show_all_history = !self.show_all_history;
+                }
+            }
+        });
+        if let Some(path) = open {
+            open_folder(&path);
+        }
+        if let Some(entry) = update {
+            self.start_history_update(ui.ctx(), entry);
+        }
     }
 
     fn draw_status_error(&mut self, ui: &mut egui::Ui, err: DownloadError) {
@@ -1115,11 +1897,27 @@ impl WorkshopApp {
         } else {
             "Show activity log"
         };
-        if ui
-            .link(RichText::new(label).size(12.0).color(MUTED))
-            .clicked()
-        {
-            self.show_log = !self.show_log;
+        let mut copy_log = false;
+        ui.horizontal(|ui| {
+            if ui
+                .link(RichText::new(label).size(12.0).color(MUTED))
+                .clicked()
+            {
+                self.show_log = !self.show_log;
+            }
+            if self.show_log {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .link(RichText::new("Copy log").size(12.0).color(MUTED))
+                        .clicked()
+                    {
+                        copy_log = true;
+                    }
+                });
+            }
+        });
+        if copy_log {
+            ui.ctx().copy_text(self.logs.join("\n"));
         }
         if self.show_log {
             ui.add_space(4.0);
@@ -1369,6 +2167,21 @@ impl WorkshopApp {
                 ui.add_space(10.0);
                 progress_bar(ui, progress);
             }
+
+            ui.add_space(8.0);
+            let mut auto = self.auto_check_updates;
+            if styled_checkbox(
+                ui,
+                &mut auto,
+                RichText::new("Check for updates when the app starts")
+                    .size(12.0)
+                    .color(MUTED),
+            )
+            .changed()
+            {
+                self.auto_check_updates = auto;
+                self.persist_settings();
+            }
         });
 
         let Some(action) = action else {
@@ -1445,6 +2258,17 @@ impl WorkshopApp {
                         .size(12.0)
                         .color(MUTED),
                     );
+                    ui.add_space(2.0);
+                    if ui
+                        .link(
+                            RichText::new("What's new")
+                                .size(12.0)
+                                .color(ACCENT_LIGHT),
+                        )
+                        .clicked()
+                    {
+                        open_url(&release.html_url);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
@@ -1476,23 +2300,26 @@ impl eframe::App for WorkshopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
         self.poll_update();
+        self.poll_preview();
 
         if self.first_frame {
             self.first_frame = false;
             ctx.memory_mut(|memory| memory.request_focus(id_input()));
         }
+        if self.startup_check_pending {
+            self.startup_check_pending = false;
+            if !self.running && !self.update_busy() {
+                self.start_update_check(ctx);
+            }
+        }
         if self.focus_account_next {
             self.focus_account_next = false;
             ctx.memory_mut(|memory| memory.request_focus(id_account()));
         }
+        self.tick_preview(ctx);
         if self.running || self.update_busy() {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
-
-        let enter_pressed = ctx.input(|input| input.key_pressed(egui::Key::Enter));
-        let text_field_focused = ctx.memory(|memory| {
-            memory.has_focus(id_input()) || memory.has_focus(id_account())
-        });
 
         let mut start_requested = false;
 
@@ -1525,14 +2352,154 @@ impl eframe::App for WorkshopApp {
             self.draw_update_dialog(ctx);
         }
 
-        if !self.running
-            && !self.update_busy()
-            && !self.show_update_dialog
-            && (start_requested || (enter_pressed && text_field_focused))
-        {
+        if !self.running && !self.update_busy() && !self.show_update_dialog && start_requested {
             self.start_download(ctx);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Download jobs (run on a worker thread)
+// ---------------------------------------------------------------------------
+
+fn send_ui(tx: &Sender<UiEvent>, ctx: &egui::Context, event: UiEvent) {
+    let _ = tx.send(event);
+    ctx.request_repaint();
+}
+
+/// Run one job on the worker thread. Every result is sent back as a `UiEvent`.
+fn run_job(
+    job: Job,
+    options: DownloadOptions,
+    install_to_steam: bool,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<UiEvent>,
+    ctx: egui::Context,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_job_inner(job, &options, install_to_steam, &cancel, &tx, &ctx)
+    }));
+    match result {
+        Ok(Ok(Some(batch))) => send_ui(&tx, &ctx, UiEvent::Done(batch)),
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => send_ui(&tx, &ctx, UiEvent::Failed(err)),
+        Err(_) => send_ui(
+            &tx,
+            &ctx,
+            UiEvent::Failed(DownloadError {
+                kind: ErrorKind::Other,
+                message: "Something unexpected went wrong in the downloader.".into(),
+                hint: Some("Try again. If it happens again, restart the app.".into()),
+                needs_account: false,
+                detail: None,
+            }),
+        ),
+    }
+}
+
+/// `Ok(None)` means the job already reported its result (the history item was up to date).
+fn run_job_inner(
+    job: Job,
+    options: &DownloadOptions,
+    install_to_steam: bool,
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<UiEvent>,
+    ctx: &egui::Context,
+) -> Result<Option<BatchResult>, DownloadError> {
+    send_ui(tx, ctx, UiEvent::Download(DownloadEvent::Checking));
+    let client = workshop::build_http_client().map_err(DownloadError::from)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::cancelled());
+    }
+    let plan = match job {
+        Job::Download { input } => {
+            workshop::resolve_inputs(&client, &input).map_err(DownloadError::from)?
+        }
+        Job::HistoryUpdate { entry } => {
+            let item = workshop::lookup_item(&client, entry.item_id).map_err(DownloadError::from)?;
+            if !history::has_newer_version(item.updated_at, entry.updated_at) {
+                send_ui(tx, ctx, UiEvent::UpToDate(item));
+                return Ok(None);
+            }
+            ResolvedPlan {
+                items: vec![item],
+                collections: Vec::new(),
+                skipped: 0,
+            }
+        }
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::cancelled());
+    }
+    let total = plan.items.len();
+    if total == 0 {
+        return Err(DownloadError {
+            kind: ErrorKind::NotFound,
+            message: "No Workshop items were found in the input.".into(),
+            hint: Some("Paste a Workshop item or collection link, then try again.".into()),
+            needs_account: false,
+            detail: None,
+        });
+    }
+    send_ui(
+        tx,
+        ctx,
+        UiEvent::QueueStarted {
+            rows: plan
+                .items
+                .iter()
+                .map(|item| item.title.clone())
+                .collect(),
+        },
+    );
+
+    let mut outcomes = Vec::new();
+    let mut cancelled = false;
+    for (index, item) in plan.items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        send_ui(
+            tx,
+            ctx,
+            UiEvent::ItemStarted {
+                index,
+                item: item.clone(),
+            },
+        );
+        let result = downloader::run_download_item(item, options, cancel, &mut |event| {
+            send_ui(tx, ctx, UiEvent::Download(event));
+        });
+        let was_cancelled = matches!(&result, Err(err) if err.is_cancelled());
+        let steam_result = match (&result, install_to_steam) {
+            (Ok(outcome), true) => Some(steam::install_into_steam(item, &outcome.output_dir)),
+            _ => None,
+        };
+        send_ui(
+            tx,
+            ctx,
+            UiEvent::ItemDone(ItemOutcome {
+                item: item.clone(),
+                result: result.clone(),
+                steam: steam_result.clone(),
+            }),
+        );
+        outcomes.push(ItemOutcome {
+            item: item.clone(),
+            result,
+            steam: steam_result,
+        });
+        if was_cancelled {
+            cancelled = true;
+            break;
+        }
+    }
+    Ok(Some(BatchResult {
+        outcomes,
+        planned: total,
+        cancelled,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1786,6 +2753,34 @@ fn step_header(ui: &mut egui::Ui, number: &str, text: &str) {
 
 fn helper(ui: &mut egui::Ui, color: Color32, text: &str) {
     ui.add(Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+}
+
+/// Checkbox in the app's dark style.
+fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, text: RichText) -> egui::Response {
+    ui.scope(|ui| {
+        let widgets = &mut ui.style_mut().visuals.widgets;
+        widgets.inactive.bg_fill = INPUT_BG;
+        widgets.inactive.weak_bg_fill = INPUT_BG;
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        widgets.inactive.fg_stroke = Stroke::new(1.5_f32, TEXT_SOFT);
+        widgets.hovered.bg_fill = INPUT_BG;
+        widgets.hovered.weak_bg_fill = INPUT_BG;
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        widgets.hovered.fg_stroke = Stroke::new(1.5_f32, ACCENT_LIGHT);
+        widgets.active.bg_fill = ACCENT;
+        widgets.active.weak_bg_fill = ACCENT;
+        widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_LIGHT);
+        widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.corner_radius = CornerRadius::same(4);
+        }
+        ui.checkbox(checked, text)
+    })
+    .inner
 }
 
 fn primary_button(

@@ -40,6 +40,12 @@ Requirements for EndeavourOS / Arch Linux:
   installed with most desktop environments. SteamCMD opens there so you can
   type your password and Steam Guard code. This app never sees or saves them.
 
+"Also install into Steam" copies each saved item into
+<Steam library>/steamapps/workshop/content/<game>/<item>. The app looks for
+Steam in ~/.local/share/Steam, ~/.steam/steam, ~/.steam/root, the Flatpak
+Steam folder, the Snap Steam folder, and the libraries listed in
+steamapps/libraryfolders.vdf.
+
 The app downloads Valve's SteamCMD on first use into:
 
   ~/.local/share/SteamWorkshopDownloader/steamcmd

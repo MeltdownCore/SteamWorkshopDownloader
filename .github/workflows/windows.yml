@@ -1,0 +1,65 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows (x86_64-pc-windows-gnu)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Show tool versions
+        shell: bash
+        run: |
+          rustc -vV
+          gcc --version | head -n 1
+
+      - name: Unit tests
+        shell: bash
+        run: cargo test --lib --locked --target x86_64-pc-windows-gnu
+
+      - name: Release build, icon and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/steam-workshop-downloader.exe dist/SteamWorkshopDownloader.exe
+          curl -fsSL -o rcedit-x64.exe https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe
+          ./rcedit-x64.exe dist/SteamWorkshopDownloader.exe \
+            --set-icon assets/icon.ico \
+            --set-file-version "${version}.0" \
+            --set-product-version "${version}.0" \
+            --set-version-string ProductName "Workshop Downloader" \
+            --set-version-string FileDescription "Steam Workshop Downloader" \
+            --set-version-string LegalCopyright "Not affiliated with Valve Corporation" \
+            --set-version-string OriginalFilename "SteamWorkshopDownloader.exe"
+          rm -f rcedit-x64.exe
+          ls -l dist/SteamWorkshopDownloader.exe
+          sha256sum dist/SteamWorkshopDownloader.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SteamWorkshopDownloader-windows-x86_64
+          path: dist/SteamWorkshopDownloader.exe
+          if-no-files-found: error
