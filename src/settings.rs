@@ -237,6 +237,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_settings_files_get_defaults_for_new_fields() {
+        let old: Settings =
+            serde_json::from_str(r#"{"save_dir":"D:\\Mods","account_name":"bob"}"#).unwrap();
+        assert_eq!(old.save_dir.as_deref(), Some(r"D:\Mods"));
+        assert_eq!(old.account_name, "bob");
+        assert!(!old.install_to_steam);
+        assert!(old.auto_check_updates);
+
+        let saved: Settings = serde_json::from_str(
+            r#"{"save_dir":null,"account_name":"","install_to_steam":true,"auto_check_updates":false}"#,
+        )
+        .unwrap();
+        assert!(saved.install_to_steam);
+        assert!(!saved.auto_check_updates);
+    }
+
+    #[test]
     fn resolves_absolute_typed_path() {
         let absolute = if cfg!(windows) {
             r"D:\Mods\Workshop Items"

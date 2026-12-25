@@ -373,6 +373,15 @@ pub fn lookup_item(
         }
     }
 
+    lookup_item_details(client, item_id)
+}
+
+/// Fetch the details of one item. The caller already knows the ID is not a collection.
+fn lookup_item_details(
+    client: &reqwest::blocking::Client,
+    item_id: u64,
+) -> Result<WorkshopItem, LookupError> {
+    let id_text = item_id.to_string();
     let details_body = format!("itemcount=1&publishedfileids[0]={id_text}");
     let response = client
         .post(DETAILS_URL)
@@ -744,21 +753,30 @@ fn collection_title(client: &reqwest::blocking::Client, collection_id: u64) -> S
 }
 
 /// Add the item IDs of a collection to `out`, in order, and follow nested collections.
+/// A nested collection that is too deep or that cannot be read is not a downloadable item:
+/// it is left out and counted as skipped instead.
 fn expand_collection_ids(
-    client: &reqwest::blocking::Client,
     children: &[CollectionChild],
     depth: usize,
+    fetch: &mut dyn FnMut(u64) -> Result<Option<Vec<CollectionChild>>, LookupError>,
     out: &mut Vec<u64>,
+    skipped: &mut usize,
 ) -> Result<(), LookupError> {
     for child in children {
         let Some(id) = child.publishedfileid.filter(|id| *id != 0) else {
             continue;
         };
-        if child.filetype == Some(2) && depth < MAX_COLLECTION_DEPTH {
-            if let Some(nested) = fetch_collection_children(client, id)? {
-                expand_collection_ids(client, &nested, depth + 1, out)?;
-                continue;
+        if child.filetype == Some(2) {
+            let nested = if depth < MAX_COLLECTION_DEPTH {
+                fetch(id)?
+            } else {
+                None
+            };
+            match nested {
+                Some(nested) => expand_collection_ids(&nested, depth + 1, fetch, out, skipped)?,
+                None => *skipped += 1,
             }
+            continue;
         }
         out.push(id);
     }
@@ -780,17 +798,22 @@ pub fn resolve_inputs(
         skipped: 0,
     };
     let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen_collections: HashSet<u64> = HashSet::new();
     for parsed in inputs {
         if let Some(children) = fetch_collection_children(client, parsed.item_id)? {
+            if !seen_collections.insert(parsed.item_id) {
+                continue;
+            }
             let title = collection_title(client, parsed.item_id);
             let mut child_ids = Vec::new();
-            expand_collection_ids(client, &children, 0, &mut child_ids)?;
-            let mut fresh = Vec::new();
-            for id in child_ids {
-                if seen.insert(id) {
-                    fresh.push(id);
-                }
-            }
+            let mut fetch = |id| fetch_collection_children(client, id);
+            expand_collection_ids(&children, 0, &mut fetch, &mut child_ids, &mut plan.skipped)?;
+            // Drop IDs that are already in the plan, and duplicates inside this collection.
+            let mut queued: HashSet<u64> = HashSet::new();
+            let fresh: Vec<u64> = child_ids
+                .into_iter()
+                .filter(|id| !seen.contains(id) && queued.insert(*id))
+                .collect();
             let mut added = 0usize;
             for chunk in fresh.chunks(DETAILS_BATCH) {
                 let details = fetch_items_details(client, chunk)?;
@@ -803,6 +826,8 @@ pub fn resolve_inputs(
                 for id in chunk {
                     let Some(item) = by_id.get(id).and_then(|detail| item_from_detail(detail))
                     else {
+                        // Hidden, banned, or removed. It is not marked as seen, so a direct
+                        // link to it still gives its own error.
                         plan.skipped += 1;
                         continue;
                     };
@@ -810,6 +835,7 @@ pub fn resolve_inputs(
                         plan.skipped += 1;
                         continue;
                     }
+                    seen.insert(*id);
                     plan.items.push(item);
                     added += 1;
                 }
@@ -820,14 +846,16 @@ pub fn resolve_inputs(
                 item_count: added,
             });
         } else {
-            if !seen.insert(parsed.item_id) {
+            if seen.contains(&parsed.item_id) {
                 continue;
             }
-            let item = lookup_item(client, parsed.item_id)?;
+            // The collection check above already said this ID is not a collection.
+            let item = lookup_item_details(client, parsed.item_id)?;
             if plan.items.len() >= MAX_PLAN_ITEMS {
                 plan.skipped += 1;
                 continue;
             }
+            seen.insert(parsed.item_id);
             plan.items.push(item);
         }
     }
@@ -1039,6 +1067,41 @@ mod tests {
 
         let not_collection = r#"{"response":{"result":1,"resultcount":0,"collectiondetails":[{"publishedfileid":"3268865488","result":9}]}}"#;
         assert!(parse_collection_children(not_collection).unwrap().is_none());
+    }
+
+    #[test]
+    fn collection_ids_never_enter_the_item_list() {
+        let child = |id: u64, filetype: u32| -> CollectionChild {
+            serde_json::from_str(&format!(
+                r#"{{"publishedfileid":"{id}","sortorder":1,"filetype":{filetype}}}"#
+            ))
+            .unwrap()
+        };
+        let root = vec![child(1, 0), child(10, 2)];
+        let mut fetched = Vec::new();
+        let mut fetch = |id: u64| -> Result<Option<Vec<CollectionChild>>, LookupError> {
+            fetched.push(id);
+            if (10..=40).contains(&id) {
+                Ok(Some(vec![child(1 + id / 10, 0), child(id + 10, 2)]))
+            } else {
+                Ok(None)
+            }
+        };
+        let mut out = Vec::new();
+        let mut skipped = 0;
+        expand_collection_ids(&root, 0, &mut fetch, &mut out, &mut skipped).unwrap();
+        assert_eq!(out, vec![1, 2, 3, 4, 5], "only real items are added");
+        assert_eq!(skipped, 1, "the collection below the depth limit is skipped");
+        assert_eq!(fetched, vec![10, 20, 30, 40], "collection 50 is too deep to read");
+
+        // A nested collection that Steam does not return is skipped, not queued as an item.
+        let broken = vec![child(77, 2)];
+        let mut fetch = |_id: u64| -> Result<Option<Vec<CollectionChild>>, LookupError> { Ok(None) };
+        let mut out = Vec::new();
+        let mut skipped = 0;
+        expand_collection_ids(&broken, 0, &mut fetch, &mut out, &mut skipped).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(skipped, 1);
     }
 
     #[test]

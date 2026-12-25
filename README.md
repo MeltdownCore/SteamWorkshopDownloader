@@ -70,9 +70,9 @@ On Linux the app keeps its data in `~/.local/share/SteamWorkshopDownloader` (or 
 4. Select **Download item** (or **Download N items**). Items download one after another with SteamCMD. **Cancel** stops the current item and the rest of the queue.
 5. When an item is saved, **Open folder** and **Copy path** help you find it. If a run holds several items, the result card lists each item with its own **Open folder** button, plus any failures and Steam install results.
 
-Collections are expanded into their items, including nested collections, up to 200 items per run. Hidden, banned, or removed entries are skipped and counted in the preview. A link to a collection whose items all fail to load gives an error.
+Collections are expanded into their items, up to 200 items per run. Nested collections are followed up to four levels deep; deeper ones are skipped. Hidden, banned, or removed entries are skipped too. All skipped entries are counted in the preview. A link to a collection whose items all fail to load gives an error.
 
-When **Also install into Steam** is on, the app picks the Steam library that already holds the item, else the library where the game is installed, else a library with Workshop content. It copies the item's files into `steamapps/workshop/content/<game>/<item>` and replaces any old files for that item. If Steam is not found, the saved copy is kept and the result card says that the copy into Steam did not happen.
+When **Also install into Steam** is on, the app picks the Steam library that already holds the item, else the library where the game is installed, else a library with Workshop content, else the first library. It copies the item's files into `steamapps/workshop/content/<game>/<item>` and replaces any old files for that item. If Steam is not found, the saved copy is kept and the result card says that the copy into Steam did not happen.
 
 **Use a Steam account** works with queues too: SteamCMD opens its own window for sign-in before the download starts. In account mode, SteamCMD keeps the login for the rest of the session, so a queue normally asks for the password and Steam Guard code only at the first item.
 

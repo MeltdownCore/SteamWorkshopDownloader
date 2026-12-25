@@ -26,8 +26,11 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       publish: ${{ steps.version.outputs.publish }}
+      ref: ${{ steps.version.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Check the tag against Cargo.toml
         id: version
@@ -62,16 +65,24 @@ jobs:
             echo "Tag version $version does not match Cargo.toml version $cargo_version. Bump Cargo.toml first."
             exit 1
           fi
-          if [ "$publish" = "true" ]; then
-            if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+          # A tag push and a manual run with a tag input both build that tag's tree. A
+          # manual run without a tag builds the branch it was started from (dry run).
+          ref="$GITHUB_REF"
+          if [ "$REF_TYPE" = "tag" ] || [ -n "$INPUT_TAG" ]; then
+            ref="refs/tags/$tag"
+            if ! git ls-remote --exit-code --tags origin "$ref" > /dev/null; then
               echo "Tag $tag does not exist on origin."
               exit 1
             fi
+          elif [ "$publish" = "true" ]; then
+            echo "publish=true needs the tag input, or a tag push."
+            exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "Release $tag (version $version), publish=$publish"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Release $tag (version $version), publish=$publish, ref=$ref"
 
   windows:
     name: Windows release file
@@ -79,6 +90,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -141,6 +154,8 @@ jobs:
             tar gzip file
 
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
 
       - name: Unit tests
         run: cargo test --lib --locked
@@ -183,6 +198,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
 
       - uses: actions/download-artifact@v4
         with:

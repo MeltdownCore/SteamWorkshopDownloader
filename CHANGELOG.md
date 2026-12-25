@@ -4,7 +4,7 @@
 
 ### What's new
 
-- **Collections and queues.** Paste a collection link, or several item links or IDs (one per line), and the app downloads each item into its own folder, one after another. Nested collections are followed, and a run takes up to 200 items.
+- **Collections and queues.** Paste a collection link, or several item links or IDs (one per line), and the app downloads each item into its own folder, one after another. Nested collections are followed up to four levels deep, and a run takes up to 200 items.
 - **Item preview.** When you paste a link, the app looks it up on Steam and shows the item title, game name, size and last update date before you start. A collection shows its item count and the first few titles.
 - **Install into Steam (optional).** Turn on **Also install into Steam** and the app copies each saved item into your Steam library's Workshop folder, so games that load mods from Steam find it at once. The saved copy stays in your folder. Off by default.
 - **Recent downloads with Update.** The app remembers the items you downloaded. Select **Update** to check Steam for a newer version; if one exists, it replaces the files in the same folder.

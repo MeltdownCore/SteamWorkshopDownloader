@@ -188,6 +188,7 @@ enum Status {
     Success {
         outcome: DownloadOutcome,
         steam: Option<Result<PathBuf, String>>,
+        updated_in_place: bool,
     },
     Batch(BatchResult),
     Error(DownloadError),
@@ -219,6 +220,7 @@ struct WorkshopApp {
     current_item: Option<WorkshopItem>,
     queue: Vec<QueueRow>,
     current_index: usize,
+    job_was_update: bool,
     preview: PreviewState,
     preview_rx: Option<Receiver<PreviewMessage>>,
     preview_generation: u64,
@@ -271,6 +273,7 @@ impl WorkshopApp {
             current_item: None,
             queue: Vec::new(),
             current_index: 0,
+            job_was_update: false,
             preview: PreviewState::Empty,
             preview_rx: None,
             preview_generation: 0,
@@ -448,6 +451,7 @@ impl WorkshopApp {
                     self.status = Status::Success {
                         outcome: done,
                         steam: outcome.steam,
+                        updated_in_place: self.job_was_update,
                     };
                 }
                 Err(err) => {
@@ -827,6 +831,7 @@ impl WorkshopApp {
         self.current_index = 0;
         self.cancelling = false;
         self.running = true;
+        self.job_was_update = matches!(&job, Job::HistoryUpdate { .. });
         self.status = Status::Working;
         self.stage = Some(StageView {
             title: "Checking on Steam".into(),
@@ -1137,7 +1142,11 @@ impl WorkshopApp {
                 Some("Download cancelled. No item folder was added.".into()),
             ),
             Status::Working => self.draw_status_working(ui),
-            Status::Success { outcome, steam } => self.draw_status_success(ui, outcome, steam),
+            Status::Success {
+                outcome,
+                steam,
+                updated_in_place,
+            } => self.draw_status_success(ui, outcome, steam, updated_in_place),
             Status::Batch(batch) => self.draw_status_batch(ui, batch),
             Status::Error(err) => self.draw_status_error(ui, err),
         }
@@ -1295,16 +1304,18 @@ impl WorkshopApp {
         ui: &mut egui::Ui,
         outcome: DownloadOutcome,
         steam: Option<Result<PathBuf, String>>,
+        updated_in_place: bool,
     ) {
         status_card(ui, SUCCESS_BG, SUCCESS_BORDER, |ui| {
             ui.horizontal(|ui| {
                 success_icon(ui);
                 ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Saved to your folder")
-                        .font(bold(16.5))
-                        .color(TEXT),
-                );
+                let heading = if updated_in_place {
+                    "Updated in the same folder"
+                } else {
+                    "Saved to your folder"
+                };
+                ui.label(RichText::new(heading).font(bold(16.5)).color(TEXT));
             });
             ui.add_space(3.0);
             ui.add(
@@ -1368,7 +1379,11 @@ impl WorkshopApp {
             helper(
                 ui,
                 MUTED,
-                "Next step: move or copy the files inside this folder into your game's mod folder. Each game has its own install steps.",
+                if updated_in_place {
+                    "The old files were replaced with the newer version. Start or restart your game to load it."
+                } else {
+                    "Next step: move or copy the files inside this folder into your game's mod folder. Each game has its own install steps."
+                },
             );
             if let Some(steam_result) = &steam {
                 ui.add_space(6.0);
